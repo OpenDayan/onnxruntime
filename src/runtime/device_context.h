@@ -171,6 +171,8 @@ private:
   void CopyToDevice(npu_buffer_t *destination, const void *source,
                     size_t bytes);
   void CopyFromDevice(void *destination, npu_buffer_t *source, size_t bytes);
+  void RunConvViaMatMul(const float *, const float *, const float *, float *,
+                        const ConvShape &);
   void RunBinary(const char *, const float *, const float *, float *,
                  const BinaryElementwiseShape &, int);
   void RunUnary(const float *, float *, const UnaryTensorShape &, const char *,

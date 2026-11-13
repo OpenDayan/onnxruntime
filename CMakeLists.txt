@@ -50,12 +50,21 @@ if(NOT DAYAN_KERNEL_OBJECTS)
   message(FATAL_ERROR "No dycc-generated Dayan ONNX kernel objects in ${DAYAN_KERNEL_OBJECT_DIR}")
 endif()
 
+# Legacy dayan-base (socket) and the FPGA SDK (KMD) publish the same API.
+if(EXISTS "${DAYAN_RUNTIME_ROOT}/runtime/include/npu_runtime.h")
+  set(DAYAN_RUNTIME_INCLUDE_DIR "${DAYAN_RUNTIME_ROOT}/runtime/include")
+  set(DAYAN_RUNTIME_LIBRARY "${DAYAN_RUNTIME_ROOT}/build/runtime/libDayanRuntime.a")
+else()
+  set(DAYAN_RUNTIME_INCLUDE_DIR "${DAYAN_RUNTIME_ROOT}/host/include")
+  set(DAYAN_RUNTIME_LIBRARY "${DAYAN_RUNTIME_ROOT}/build/host/driver/libDayanRuntime.a")
+endif()
+
 add_library(dayan_runtime_vendor STATIC
   ${DAYAN_KERNEL_OBJECTS})
 target_include_directories(dayan_runtime_vendor PUBLIC
-  "${DAYAN_RUNTIME_ROOT}/host/include")
+  "${DAYAN_RUNTIME_INCLUDE_DIR}")
 target_link_libraries(dayan_runtime_vendor PUBLIC
-  "${DAYAN_RUNTIME_ROOT}/build/host/driver/libDayanRuntime.a"
+  "${DAYAN_RUNTIME_LIBRARY}"
   ${CMAKE_DL_LIBS} pthread)
 set_target_properties(dayan_runtime_vendor PROPERTIES LINKER_LANGUAGE CXX)
 
@@ -64,7 +73,7 @@ add_library(dayan_runtime_bridge STATIC
   src/runtime/device_buffer.cpp
   src/runtime/dayan_context_impl.cpp)
 target_include_directories(dayan_runtime_bridge PUBLIC
-  src "${DAYAN_RUNTIME_ROOT}/host/include")
+  src "${DAYAN_RUNTIME_INCLUDE_DIR}")
 target_link_libraries(dayan_runtime_bridge PUBLIC dayan_runtime_vendor)
 
 

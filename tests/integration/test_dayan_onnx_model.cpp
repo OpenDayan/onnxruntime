@@ -17,6 +17,7 @@
 #include "onnxruntime_cxx_api.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
@@ -45,6 +46,8 @@ struct Options {
   float absolute = 1e-4f;
   float relative = 1e-4f;
   bool report_max_error_percent = false;
+  int warmup = 0;
+  int iterations = 1;
 };
 
 std::unordered_map<std::string, size_t> ParseCounts(const std::string &text) {
@@ -91,6 +94,10 @@ Options Parse(int argc, char **argv) {
       options.absolute = std::stof(argv[++index]);
     else if (argument == "--rtol" && index + 1 < argc)
       options.relative = std::stof(argv[++index]);
+    else if (argument == "--warmup" && index + 1 < argc)
+      options.warmup = std::stoi(argv[++index]);
+    else if (argument == "--iterations" && index + 1 < argc)
+      options.iterations = std::stoi(argv[++index]);
     else if (argument == "--report-max-error-percent")
       options.report_max_error_percent = true;
     else
@@ -105,6 +112,8 @@ Options Parse(int argc, char **argv) {
         "--model, --plugin, --data-dir and assignment "
         "expectations are required");
   }
+  if (options.warmup < 0 || options.iterations <= 0)
+    throw std::invalid_argument("warmup must be >= 0 and iterations > 0");
   if (options.absolute < 0.0f || options.relative < 0.0f)
     throw std::invalid_argument("invalid tolerance");
   return options;
@@ -312,6 +321,32 @@ void CheckAssignment(const Ort::Session &session, const Options &options) {
 
 } // namespace
 
+template <typename Inputs>
+auto Benchmark(Ort::Session &session, Inputs &inputs, const Options &options,
+               const char *label) {
+  for (int i = 0; i < options.warmup; ++i)
+    static_cast<void>(Run(session, inputs));
+  std::vector<double> samples;
+  Tensor output;
+  for (int i = 0; i < options.iterations; ++i) {
+    const auto start = std::chrono::steady_clock::now();
+    output = Run(session, inputs);
+    samples.push_back(std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - start).count());
+  }
+  std::sort(samples.begin(), samples.end());
+  double sum = 0;
+  for (double value : samples) sum += value;
+  std::cout << "PERF " << label << " warmup=" << options.warmup
+            << " iterations=" << options.iterations
+            << " mean_ms=" << sum / samples.size()
+            << " median_ms=" << (samples[(samples.size()-1)/2] +
+                                    samples[samples.size()/2]) / 2
+            << " min_ms=" << samples.front() << " max_ms=" << samples.back()
+            << std::endl;
+  return output;
+}
+
 int main(int argc, char **argv) {
   try {
     const Options options = Parse(argc, argv);
@@ -322,7 +357,9 @@ int main(int argc, char **argv) {
         GraphOptimizationLevel::ORT_DISABLE_ALL);
     Ort::Session cpu_session(env, options.model.c_str(), cpu_options);
     auto inputs = LoadInputs(cpu_session, options.data_dir);
-    const auto cpu = Run(cpu_session, inputs);
+    const auto cpu = (options.iterations > 1 || options.warmup > 0)
+        ? Benchmark(cpu_session, inputs, options, "CPU")
+        : Run(cpu_session, inputs);
 
     env.RegisterExecutionProviderLibrary(kRegistrationName, options.plugin);
     {
@@ -347,7 +384,9 @@ int main(int argc, char **argv) {
       Ort::Session session(env, options.model.c_str(), session_options);
       CheckAssignment(session, options);
 
-      const auto output = Run(session, inputs);
+      const auto output = (options.iterations > 1 || options.warmup > 0)
+          ? Benchmark(session, inputs, options, "Dayan")
+          : Run(session, inputs);
       const Comparison comparison =
           Compare(output, cpu, options.absolute, options.relative,
                   "CPU/Dayan", options.report_max_error_percent);

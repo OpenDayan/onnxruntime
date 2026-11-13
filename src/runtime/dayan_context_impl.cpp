@@ -617,12 +617,62 @@ void DeviceContext::ValidateConvResources(const ConvShape &s) {
         "Conv outside tested device candidate envelope");
 }
 
+void DeviceContext::RunConvViaMatMul(const float *input, const float *weight,
+                                    const float *bias, float *output,
+                                    const ConvShape &s) {
+  const int64_t plane = int64_t(s.output_h) * s.output_w;
+  const int64_t k = int64_t(s.input_channels_per_group) * s.kernel_h * s.kernel_w;
+  const int64_t co = s.output_channels_per_group;
+  const auto mm = ValidateMatMulShapes({plane, k}, {k, co});
+  if (CheckedMultiply(uint64_t(plane), uint64_t(k), "Conv im2col") >
+      (256ULL * 1024 * 1024) / sizeof(float))
+    throw std::invalid_argument("Conv im2col exceeds 256 MiB envelope");
+  std::vector<float> columns(size_t(plane) * k), weights(size_t(k) * co);
+  std::vector<float> result(size_t(plane) * co);
+  for (int32_t group = 0; group < s.group; ++group) {
+    for (int64_t channel = 0; channel < co; ++channel)
+      for (int64_t inner = 0; inner < k; ++inner)
+        weights[inner * co + channel] =
+            weight[(int64_t(group) * co + channel) * k + inner];
+    for (int32_t batch = 0; batch < s.batch; ++batch) {
+      for (int32_t y = 0; y < s.output_h; ++y)
+        for (int32_t x = 0; x < s.output_w; ++x) {
+          size_t at = (int64_t(y) * s.output_w + x) * k;
+          for (int32_t channel = 0; channel < s.input_channels_per_group; ++channel)
+            for (int32_t ky = 0; ky < s.kernel_h; ++ky)
+              for (int32_t kx = 0; kx < s.kernel_w; ++kx) {
+                const int64_t iy = int64_t(y) * s.stride_h +
+                                   int64_t(ky) * s.dilation_h - s.pad_h;
+                const int64_t ix = int64_t(x) * s.stride_w +
+                                   int64_t(kx) * s.dilation_w - s.pad_w;
+                const int64_t c = int64_t(group) * s.input_channels_per_group + channel;
+                columns[at++] = iy >= 0 && iy < s.input_h && ix >= 0 && ix < s.input_w
+                    ? input[((int64_t(batch) * s.input_channels + c) * s.input_h + iy) * s.input_w + ix]
+                    : 0.0f;
+              }
+        }
+      RunMatMul(columns.data(), weights.data(), result.data(), mm);
+      for (int64_t channel = 0; channel < co; ++channel) {
+        const int64_t out_channel = int64_t(group) * co + channel;
+        for (int64_t pixel = 0; pixel < plane; ++pixel)
+          output[(int64_t(batch) * s.output_channels + out_channel) * plane + pixel] =
+              result[pixel * co + channel] + (bias ? bias[out_channel] : 0.0f);
+      }
+    }
+  }
+}
+
 void DeviceContext::RunConv(const float *input, const float *weight,
                             const float *bias, float *output,
                             const ConvShape &shape) {
   if (!input || !weight || !output || (shape.has_bias && !bias))
     throw std::invalid_argument("Conv");
   ValidateConvResources(shape);
+  // The single-core FPGA uses the qualified GEMM path, not RTL's tiled Conv.
+  if (!runtime_.supports_four_core()) {
+    RunConvViaMatMul(input, weight, bias, output, shape);
+    return;
+  }
   std::lock_guard lock(mutex_);
   ConvShape s = shape;
   s.input_channels = shape.input_channels_per_group;

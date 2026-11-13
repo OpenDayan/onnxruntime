@@ -49,10 +49,17 @@ void DayanRuntime::Initialize() {
   four_core_ = false;
   npu_runtime_options_t options;
   npu_runtime_options_init(&options);
+#if NPU_RUNTIME_OPTIONS_VERSION >= 6
+  if (const char *device = std::getenv("DAYAN_DEVICE_PATH")) {
+    if (*device)
+      options.device_path = device;
+  }
+#else
   if (const char *socket = std::getenv("DAYAN_SERVER_SOCKET")) {
     if (*socket)
       options.server_socket = socket;
   }
+#endif
   RequireSuccess(npu_runtime_open(&runtime_, &options), "npu_runtime_open");
   RequireSuccess(npu_runtime_get_uram_capacity(runtime_, &uram_capacity_),
                  "npu_runtime_get_uram_capacity");

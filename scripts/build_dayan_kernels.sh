@@ -19,13 +19,18 @@ set -euo pipefail
 
 : "${DAYAN_ROOT:?set DAYAN_ROOT to the dayan-base repository root}"
 OUT="${DAYAN_KERNEL_OBJECT_DIR:-${DAYAN_ROOT}/build/demo/onnx}"
+SDK_ROOT="${DAYAN_RUNTIME_ROOT:-${DAYAN_ROOT}}"
 DYCC="${DAYAN_ROOT}/host/dycc/dycc"
+if [[ -x "${SDK_ROOT}/toolchain/dycc/dycc" ]]; then
+    DYCC="${SDK_ROOT}/toolchain/dycc/dycc"
+fi
 
 mkdir -p "$OUT"
 
 for src in "$DAYAN_ROOT"/demo/onnx/kernel_*.cpp; do
     name="$(basename "$src" .cpp)"
-    "$DYCC" -I"$(dirname "$src")" --save-temps="$OUT/$name-temps" \
+    "$DYCC" --dayan-root "$SDK_ROOT" -I"$(dirname "$src")" \
+        -Xdevice -I"${DAYAN_ROOT}/device/include/api" --save-temps="$OUT/$name-temps" \
         -c "$src" -o "$OUT/$name.o"
     echo "built $name.o"
 done

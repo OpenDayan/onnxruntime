@@ -305,8 +305,7 @@ int main(int argc, char **argv) {
               << " dilation=" << ShapeText(options.dilation)
               << " group=" << options.group << " auto_pad=" << options.auto_pad
               << " output=" << ShapeText(shape.output_shape)
-              << " tile=8,8,32,16"
-              << " pipeline=1 cores=4 wall_ms=" << wall_ms
+              << " backend=runtime-selected wall_ms=" << wall_ms
               << " cycle=unavailable"
               << " reference=" << options.reference
               << " strict=" << (strict ? "yes" : "no")
