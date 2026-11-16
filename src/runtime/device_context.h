@@ -75,9 +75,12 @@ struct alignas(64) Conv2dProfileRecord {
   uint64_t start, end, call_id, task, hart, completed, phase[16];
 };
 static_assert(sizeof(Conv2dProfileRecord) == 192, "Conv timing ABI mismatch");
+int conv2d_tile_1c(npu_buffer_t *, npu_buffer_t *, npu_buffer_t *, npu_buffer_t *,
+                  npu_buffer_t *, uint64_t, const npu_kernel_launch_attrs_t *);
 int conv2d_tile_4c(npu_buffer_t *, npu_buffer_t *, npu_buffer_t *, npu_buffer_t *,
                   npu_buffer_t *, uint64_t, const npu_kernel_launch_attrs_t *);
 #else
+int conv2d_tile_1c(npu_buffer_t *, npu_buffer_t *, npu_buffer_t *, npu_buffer_t *, const npu_kernel_launch_attrs_t *);
 int conv2d_tile_4c(npu_buffer_t *, npu_buffer_t *, npu_buffer_t *, npu_buffer_t *, const npu_kernel_launch_attrs_t *);
 #endif
 
@@ -171,8 +174,6 @@ private:
   void CopyToDevice(npu_buffer_t *destination, const void *source,
                     size_t bytes);
   void CopyFromDevice(void *destination, npu_buffer_t *source, size_t bytes);
-  void RunConvViaMatMul(const float *, const float *, const float *, float *,
-                        const ConvShape &);
   void RunBinary(const char *, const float *, const float *, float *,
                  const BinaryElementwiseShape &, int);
   void RunUnary(const float *, float *, const UnaryTensorShape &, const char *,

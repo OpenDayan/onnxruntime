@@ -617,63 +617,17 @@ void DeviceContext::ValidateConvResources(const ConvShape &s) {
         "Conv outside tested device candidate envelope");
 }
 
-void DeviceContext::RunConvViaMatMul(const float *input, const float *weight,
-                                    const float *bias, float *output,
-                                    const ConvShape &s) {
-  const int64_t plane = int64_t(s.output_h) * s.output_w;
-  const int64_t k = int64_t(s.input_channels_per_group) * s.kernel_h * s.kernel_w;
-  const int64_t co = s.output_channels_per_group;
-  const auto mm = ValidateMatMulShapes({plane, k}, {k, co});
-  if (CheckedMultiply(uint64_t(plane), uint64_t(k), "Conv im2col") >
-      (256ULL * 1024 * 1024) / sizeof(float))
-    throw std::invalid_argument("Conv im2col exceeds 256 MiB envelope");
-  std::vector<float> columns(size_t(plane) * k), weights(size_t(k) * co);
-  std::vector<float> result(size_t(plane) * co);
-  for (int32_t group = 0; group < s.group; ++group) {
-    for (int64_t channel = 0; channel < co; ++channel)
-      for (int64_t inner = 0; inner < k; ++inner)
-        weights[inner * co + channel] =
-            weight[(int64_t(group) * co + channel) * k + inner];
-    for (int32_t batch = 0; batch < s.batch; ++batch) {
-      for (int32_t y = 0; y < s.output_h; ++y)
-        for (int32_t x = 0; x < s.output_w; ++x) {
-          size_t at = (int64_t(y) * s.output_w + x) * k;
-          for (int32_t channel = 0; channel < s.input_channels_per_group; ++channel)
-            for (int32_t ky = 0; ky < s.kernel_h; ++ky)
-              for (int32_t kx = 0; kx < s.kernel_w; ++kx) {
-                const int64_t iy = int64_t(y) * s.stride_h +
-                                   int64_t(ky) * s.dilation_h - s.pad_h;
-                const int64_t ix = int64_t(x) * s.stride_w +
-                                   int64_t(kx) * s.dilation_w - s.pad_w;
-                const int64_t c = int64_t(group) * s.input_channels_per_group + channel;
-                columns[at++] = iy >= 0 && iy < s.input_h && ix >= 0 && ix < s.input_w
-                    ? input[((int64_t(batch) * s.input_channels + c) * s.input_h + iy) * s.input_w + ix]
-                    : 0.0f;
-              }
-        }
-      RunMatMul(columns.data(), weights.data(), result.data(), mm);
-      for (int64_t channel = 0; channel < co; ++channel) {
-        const int64_t out_channel = int64_t(group) * co + channel;
-        for (int64_t pixel = 0; pixel < plane; ++pixel)
-          output[(int64_t(batch) * s.output_channels + out_channel) * plane + pixel] =
-              result[pixel * co + channel] + (bias ? bias[out_channel] : 0.0f);
-      }
-    }
-  }
-}
-
 void DeviceContext::RunConv(const float *input, const float *weight,
                             const float *bias, float *output,
                             const ConvShape &shape) {
   if (!input || !weight || !output || (shape.has_bias && !bias))
     throw std::invalid_argument("Conv");
   ValidateConvResources(shape);
-  // The single-core FPGA uses the qualified GEMM path, not RTL's tiled Conv.
-  if (!runtime_.supports_four_core()) {
-    RunConvViaMatMul(input, weight, bias, output, shape);
-    return;
-  }
   std::lock_guard lock(mutex_);
+  const bool four_core = runtime_.supports_four_core();
+  const uint32_t task_count = four_core ? 4U : 1U;
+  const char *kernel_name = four_core ? "conv2d_tile_4c" : "conv2d_tile_1c";
+  const auto launch_conv = four_core ? conv2d_tile_4c : conv2d_tile_1c;
   ConvShape s = shape;
   s.input_channels = shape.input_channels_per_group;
   s.output_channels = shape.output_channels_per_group;
@@ -793,7 +747,8 @@ void DeviceContext::RunConv(const float *input, const float *weight,
 
 #if defined(DAYAN_CONV_PROFILE)
     Conv2dProfileRecord records[4]{};
-    DayanDeviceBuffer timing_buffer(runtime_, sizeof(records));
+    const size_t timing_bytes = task_count * sizeof(records[0]);
+    DayanDeviceBuffer timing_buffer(runtime_, timing_bytes);
     static std::atomic<uint64_t> next_call_id{0};
 #endif
     for (int32_t batch = 0; batch < shape.batch; ++batch) {
@@ -809,24 +764,23 @@ void DeviceContext::RunConv(const float *input, const float *weight,
                    packed_input.size() * sizeof(uint16_t));
       npu_kernel_launch_attrs_t attrs{};
       npu_kernel_launch_attrs_init(&attrs, runtime_.context(),
-                                   runtime_.stream(), "conv2d_tile_4c");
-      const auto launch_conv = conv2d_tile_4c;
-      attrs.config.task_dim = NPUTaskDim3{4U, 1, 1};
+                                   runtime_.stream(), kernel_name);
+      attrs.config.task_dim = NPUTaskDim3{task_count, 1, 1};
       attrs.config.task_mode =
-          NPUTaskMode::kFourCore;
+          four_core ? NPUTaskMode::kFourCore : NPUTaskMode::kSingleCore;
       attrs.timeout_ms = kTimeout;
 #if defined(DAYAN_CONV_PROFILE)
       // 超时后必须确认任务已终止，才能再次提交。
       attrs.timeout_ms = 45U * 60U * 1000U;
       const uint64_t call_id = ++next_call_id;
       std::memset(records, 0, sizeof(records));
-      CopyToDevice(timing_buffer.Get(), records, sizeof(records));
+      CopyToDevice(timing_buffer.Get(), records, timing_bytes);
       RequireSuccess(launch_conv(config_buffer.Get(), in.Get(),
                                    weights.Get(), out.Get(), timing_buffer.Get(),
                                    call_id, &attrs),
-                     "Conv tiled 4c profiling");
-      CopyFromDevice(records, timing_buffer.Get(), sizeof(records));
-      for (uint64_t task = 0; task < 4; ++task) {
+                     kernel_name);
+      CopyFromDevice(records, timing_buffer.Get(), timing_bytes);
+      for (uint64_t task = 0; task < task_count; ++task) {
         const auto &r = records[task];
         if (r.completed != 1 || r.call_id != call_id || r.task != task ||
             r.end <= r.start)
@@ -851,7 +805,7 @@ void DeviceContext::RunConv(const float *input, const float *weight,
 #else
       RequireSuccess(launch_conv(config_buffer.Get(), in.Get(),
                                    weights.Get(), out.Get(), &attrs),
-                     "Conv tiled 4c");
+                     kernel_name);
 #endif
       CopyFromDevice(packed_output.data(), out.Get(),
                      packed_output.size() * sizeof(float));
