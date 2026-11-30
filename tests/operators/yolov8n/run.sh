@@ -34,11 +34,16 @@ fi
 name="$(basename "${IMAGE%.*}")"
 data_dir="${MODEL_DIR}/images/${name}/data"
 result_dir="${MODEL_DIR}/images/${name}_${POSTPROCESS}/results"
+fp16_args=()
+if [[ -n "${YOLO_FP16_DIR:-}" ]]; then
+  fp16_args=(--yolov8n-fp16-dir "${YOLO_FP16_DIR}" --yolov8n-mode "${YOLO_FP16_MODE:-fused}")
+  result_dir="${MODEL_DIR}/images/${name}_${POSTPROCESS}_fp16/results"
+fi
 
 echo "========== yolov8n image=${name} postprocess=${POSTPROCESS} =========="
 "${BUILD_DIR}/test_dayan_yolov8n" --model "${MODEL}" \
   --plugin "${BUILD_DIR}/libdayan_ep.so" \
-  --kernel-elf "${ELF}" --data-dir "${data_dir}" \
+  --kernel-elf "${ELF}" --data-dir "${data_dir}" "${fp16_args[@]}" \
   --results-json "${result_dir}/results.json"
 "${PYTHON}" "${ROOT_DIR}/tools/yolov8n_image.py" draw \
   --metadata "${data_dir}/image_meta.json" \

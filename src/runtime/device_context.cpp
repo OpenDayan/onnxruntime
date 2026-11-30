@@ -16,6 +16,8 @@
 
 #include "runtime/device_context.h"
 
+#include "runtime/yolov8n_fp16.h"
+
 #include <cstring>
 #include <limits>
 

@@ -28,7 +28,7 @@ set(DAYAN_ROOT "" CACHE PATH "dayan-base repository root")
 set(DAYAN_RUNTIME_ROOT "${DAYAN_ROOT}" CACHE PATH "dayan-base runtime repository root")
 set(DAYAN_KERNEL_ROOT "${DAYAN_ROOT}" CACHE PATH "dayan-base kernel repository root")
 set(DAYAN_KERNEL_OBJECT_DIR "${DAYAN_KERNEL_ROOT}/build/demo/onnx" CACHE PATH "dycc-generated ONNX kernel objects")
-file(GLOB DAYAN_KERNEL_OBJECTS "${DAYAN_KERNEL_OBJECT_DIR}/*.o")
+file(GLOB DAYAN_KERNEL_OBJECTS "${DAYAN_KERNEL_OBJECT_DIR}/kernel_*.o")
 
 foreach(required_var ONNXRUNTIME_ROOT ONNXRUNTIME_LIB_DIR DAYAN_RUNTIME_ROOT DAYAN_KERNEL_ROOT)
   if(NOT ${required_var})
@@ -59,6 +59,14 @@ else()
   set(DAYAN_RUNTIME_LIBRARY "${DAYAN_RUNTIME_ROOT}/build/host/driver/libDayanRuntime.a")
 endif()
 
+foreach(root IN ITEMS yolov8n_seq yolov8n_fused yolov8n_plan)
+  set(object "${DAYAN_KERNEL_OBJECT_DIR}/${root}.o")
+  if(NOT EXISTS "${object}")
+    message(FATAL_ERROR "Missing ${root}: rebuild device objects with scripts/build_dayan_kernels.sh")
+  endif()
+  list(APPEND DAYAN_KERNEL_OBJECTS "${object}")
+endforeach()
+
 add_library(dayan_runtime_vendor STATIC
   ${DAYAN_KERNEL_OBJECTS})
 target_include_directories(dayan_runtime_vendor PUBLIC
@@ -71,10 +79,13 @@ set_target_properties(dayan_runtime_vendor PROPERTIES LINKER_LANGUAGE CXX)
 add_library(dayan_runtime_bridge STATIC
   src/runtime/device_context.cpp
   src/runtime/device_buffer.cpp
-  src/runtime/dayan_context_impl.cpp)
+  src/runtime/dayan_context_impl.cpp
+  src/runtime/yolov8n_fp16.cpp)
 target_include_directories(dayan_runtime_bridge PUBLIC
   src "${DAYAN_RUNTIME_INCLUDE_DIR}")
-target_link_libraries(dayan_runtime_bridge PUBLIC dayan_runtime_vendor)
+find_package(OpenSSL REQUIRED COMPONENTS Crypto)
+target_include_directories(dayan_runtime_bridge PRIVATE "${DAYAN_KERNEL_ROOT}/demo/networks/yolov8n")
+target_link_libraries(dayan_runtime_bridge PUBLIC dayan_runtime_vendor PRIVATE OpenSSL::Crypto)
 
 
 add_library(dayan_ep SHARED
@@ -120,6 +131,9 @@ target_include_directories(test_dayan_onnx_model PRIVATE "${ONNXRUNTIME_INCLUDE_
 target_link_libraries(test_dayan_onnx_model PRIVATE "${ONNXRUNTIME_LIBRARY}")
 set_target_properties(test_dayan_onnx_model PROPERTIES
   BUILD_RPATH "${ONNXRUNTIME_LIB_DIR}")
+
+add_executable(test_dayan_yolov8n_fp16 tests/direct/test_dayan_yolov8n_fp16.cpp)
+target_link_libraries(test_dayan_yolov8n_fp16 PRIVATE dayan_runtime_bridge)
 
 add_executable(test_dayan_matmul tests/direct/test_dayan_matmul.cpp)
 target_include_directories(test_dayan_matmul PRIVATE src)

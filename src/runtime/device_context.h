@@ -86,6 +86,8 @@ int conv2d_tile_4c(npu_buffer_t *, npu_buffer_t *, npu_buffer_t *, npu_buffer_t 
 
 namespace dayan {
 
+class Yolov8nFp16Runner;
+
 class DayanRuntime final {
 public:
   DayanRuntime() = default;
@@ -152,6 +154,9 @@ public:
   void RunGatherNd(const int64_t *, const int64_t *, int64_t *,
                    const GatherNdShape &);
 
+  uint64_t RunYolov8nFp16(const float *image, float *predictions, const std::string &directory,
+                          bool fused = true);
+
   const std::string &kernel_elf() const noexcept { return kernel_elf_; }
   bool cpu_bf16_conv_reference() const noexcept {
     return cpu_bf16_conv_reference_;
@@ -185,6 +190,9 @@ private:
   DayanRuntime runtime_;
   std::vector<ProfileRecord> profile_records_;
   std::mutex mutex_;
+  std::unique_ptr<Yolov8nFp16Runner> yolov8n_fp16_;
+  std::string yolov8n_directory_;
+  bool yolov8n_fused_ = true;
 };
 
 using DeviceContextPtr = std::shared_ptr<DeviceContext>;

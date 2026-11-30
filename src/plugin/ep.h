@@ -35,6 +35,9 @@ public:
     std::string device_mode;
     std::unordered_set<std::string> enabled_ops;
     std::unordered_set<std::string> disabled_ops;
+
+    std::string yolov8n_fp16_dir;
+    bool yolov8n_fused = true;
     uint32_t device_id{};
   };
 
@@ -72,6 +75,8 @@ private:
   static bool SupportsGatherNd(const Ort::ConstNode &node);
   static std::optional<Ort::ConstNode>
   MatchSiluPattern(const Ort::ConstNode &mul);
+
+  static std::optional<std::vector<Ort::ConstNode>> MatchYolov8n(const Ort::ConstGraph &graph);
   bool IsOperatorEnabled(const std::string &operator_type) const;
 
   DayanEpFactory &factory_;

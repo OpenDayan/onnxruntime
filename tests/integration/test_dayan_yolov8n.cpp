@@ -41,6 +41,9 @@ struct Options {
   std::string cpu_conv_reference{"fp32"};
   std::string plugin;
   std::string kernel_elf;
+
+  std::string yolov8n_fp16_dir;
+  std::string yolov8n_mode = "fused";
   std::filesystem::path data_dir;
   std::filesystem::path results_json;
   bool cpu_only = false;
@@ -58,6 +61,10 @@ Options Parse(int argc, char **argv) {
       result.plugin = argv[++index];
     else if (argument == "--kernel-elf" && index + 1 < argc)
       result.kernel_elf = argv[++index];
+    else if (argument == "--yolov8n-fp16-dir" && index + 1 < argc)
+      result.yolov8n_fp16_dir = argv[++index];
+    else if (argument == "--yolov8n-mode" && index + 1 < argc)
+      result.yolov8n_mode = argv[++index];
     else if (argument == "--data-dir" && index + 1 < argc)
       result.data_dir = argv[++index];
     else if (argument == "--results-json" && index + 1 < argc)
@@ -441,11 +448,17 @@ int main(int argc, char **argv) {
           GraphOptimizationLevel::ORT_DISABLE_ALL);
       session_options.AddConfigEntry("session.record_ep_graph_assignment_info",
                                      "1");
-      const std::unordered_map<std::string, std::string> ep_options{
-          {"kernel_elf", options.kernel_elf}};
+      std::unordered_map<std::string, std::string> ep_options{{"kernel_elf", options.kernel_elf}};
+      if (!options.yolov8n_fp16_dir.empty()) {
+        ep_options.emplace("yolov8n_fp16_dir", options.yolov8n_fp16_dir);
+        ep_options.emplace("yolov8n_mode", options.yolov8n_mode);
+      }
       session_options.AppendExecutionProvider_V2(env, devices, ep_options);
-      Ort::Session session(env, options.model.c_str(), session_options);
-      const size_t dayan_nodes = CheckAssignment(session);
+      size_t dayan_nodes;
+      {
+        Ort::Session session(env, options.model.c_str(), session_options);
+        dayan_nodes = CheckAssignment(session);
+      }
       env.UnregisterExecutionProviderLibrary(kRegistrationName);
       std::cout << "dayan_nodes=" << dayan_nodes << std::endl;
       std::cout << "PASS" << std::endl;
@@ -489,8 +502,11 @@ int main(int argc, char **argv) {
           GraphOptimizationLevel::ORT_DISABLE_ALL);
       options_with_ep.AddConfigEntry("session.record_ep_graph_assignment_info",
                                      "1");
-      const std::unordered_map<std::string, std::string> ep_options{
-          {"kernel_elf", options.kernel_elf}};
+      std::unordered_map<std::string, std::string> ep_options{{"kernel_elf", options.kernel_elf}};
+      if (!options.yolov8n_fp16_dir.empty()) {
+        ep_options.emplace("yolov8n_fp16_dir", options.yolov8n_fp16_dir);
+        ep_options.emplace("yolov8n_mode", options.yolov8n_mode);
+      }
       options_with_ep.AppendExecutionProvider_V2(env, devices, ep_options);
       Ort::Session session(env, options.model.c_str(), options_with_ep);
       dayan_nodes = CheckAssignment(session);

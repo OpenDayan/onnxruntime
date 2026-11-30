@@ -191,6 +191,13 @@ OrtStatus *ORT_API_CALL DayanEpFactory::CreateEpImpl(
       *session_options, std::string(kOptionPrefix) + "enabled_ops", ""), "enabled_ops");
   config.disabled_ops = ParseOperatorSet(GetSessionOption(
       *session_options, std::string(kOptionPrefix) + "disabled_ops", ""), "disabled_ops");
+  config.yolov8n_fp16_dir =
+      GetSessionOption(*session_options, std::string(kOptionPrefix) + "yolov8n_fp16_dir", "");
+  const auto yolo_mode =
+      GetSessionOption(*session_options, std::string(kOptionPrefix) + "yolov8n_mode", "fused");
+  if (yolo_mode != "fused" && yolo_mode != "seq")
+    return Ort::GetApi().CreateStatus(ORT_INVALID_ARGUMENT, "yolov8n_mode must be fused or seq");
+  config.yolov8n_fused = yolo_mode == "fused";
   if (config.kernel_elf.empty()) {
     return factory.api_.CreateStatus(ORT_INVALID_ARGUMENT,
                                      "Dayan EP option kernel_elf is required");

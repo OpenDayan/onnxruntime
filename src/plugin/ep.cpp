@@ -15,6 +15,7 @@
 ***************************************************************************************/
 
 #include "plugin/ep.h"
+#include "runtime/yolov8n_fp16.h"
 
 #include <algorithm>
 #include <array>
@@ -86,10 +87,22 @@ bool IsNmsShapeCompatible(const std::vector<int64_t> &boxes,
   return boxes[1] <= 0 || scores[2] <= 0 || boxes[1] == scores[2];
 }
 
-class SiluNodeComputeInfo final : public OrtNodeComputeInfo {
+std::vector<int64_t> FloatTensorShape(const Ort::ConstValueInfo &value) {
+  const auto type = value.TypeInfo();
+  if (type.GetONNXType() != ONNX_TYPE_TENSOR)
+    return {};
+  const auto info = type.GetTensorTypeAndShapeInfo();
+  if (info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT)
+    return {};
+  return info.GetShape();
+}
+
+class FusedNodeComputeInfo final : public OrtNodeComputeInfo {
 public:
-  explicit SiluNodeComputeInfo(DeviceContextPtr context)
-      : context_(std::move(context)) {
+  enum class Kind { kSilu, kYolov8n };
+
+  FusedNodeComputeInfo(DeviceContextPtr context, Kind kind, std::string directory, bool fused)
+      : context_(std::move(context)), kind_(kind), directory_(std::move(directory)), fused_(fused) {
     ort_version_supported = ORT_API_VERSION;
     CreateState = CreateStateImpl;
     Compute = ComputeImpl;
@@ -102,24 +115,46 @@ private:
                   void **compute_state) noexcept {
     DAYAN_EXCEPTION_GUARD_BEGIN
     if (compute_state == nullptr) {
-      return Ort::GetApi().CreateStatus(ORT_INVALID_ARGUMENT,
-                                        "SiLU compute state is null");
+      return Ort::GetApi().CreateStatus(ORT_INVALID_ARGUMENT, "fused node compute state is null");
     }
-    const auto &self = *static_cast<SiluNodeComputeInfo *>(compute_info);
+    const auto &self = *static_cast<FusedNodeComputeInfo *>(compute_info);
     *compute_state = new DeviceContextPtr(self.context_);
     return nullptr;
     DAYAN_EXCEPTION_GUARD_END
   }
 
-  static OrtStatus *ORT_API_CALL ComputeImpl(
-      OrtNodeComputeInfo *, void *compute_state,
-      OrtKernelContext *kernel_context) noexcept {
+  static OrtStatus *RunYolov8n(OrtKernelContext *kernel_context, DeviceContext &context,
+                               const std::string &directory, bool fused) {
+    Ort::KernelContext ort_context(kernel_context);
+    const Ort::ConstValue input = ort_context.GetInput(0);
+    const auto info = input.GetTensorTypeAndShapeInfo();
+    if (info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
+        info.GetShape() != std::vector<int64_t>{1, 3, 640, 640}) {
+      throw std::invalid_argument("Dayan YOLOv8n FP16 requires an FP32 [1,3,640,640] input");
+    }
+    Ort::UnownedValue output = ort_context.GetOutput(0, std::vector<int64_t>{1, 84, 8400});
+    const auto start = std::chrono::steady_clock::now();
+    const auto cycles = context.RunYolov8nFp16(input.GetTensorData<float>(),
+                                               output.GetTensorMutableData<float>(), directory, fused);
+    if (std::getenv("DAYAN_YOLOV8N_FP16_CYCLES") != nullptr) {
+      const auto wall =
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+      std::fprintf(stderr, "yolov8n_fp16 mode=%s launches=1 cycles=%llu wall_ms=%.3f\n",
+                   fused ? "fused" : "seq", static_cast<unsigned long long>(cycles), wall);
+    }
+    return nullptr;
+  }
+
+  static OrtStatus *ORT_API_CALL ComputeImpl(OrtNodeComputeInfo *compute_info, void *compute_state,
+                                             OrtKernelContext *kernel_context) noexcept {
     DAYAN_EXCEPTION_GUARD_BEGIN
     if (compute_state == nullptr) {
-      return Ort::GetApi().CreateStatus(ORT_EP_FAIL,
-                                        "SiLU compute state is missing");
+      return Ort::GetApi().CreateStatus(ORT_EP_FAIL, "fused node compute state is missing");
     }
+    auto &self = *static_cast<FusedNodeComputeInfo *>(compute_info);
     auto &context = **static_cast<DeviceContextPtr *>(compute_state);
+    if (self.kind_ == Kind::kYolov8n)
+      return RunYolov8n(kernel_context, context, self.directory_, self.fused_);
     Ort::KernelContext ort_context(kernel_context);
     const Ort::ConstValue input = ort_context.GetInput(0);
     const auto info = input.GetTensorTypeAndShapeInfo();
@@ -142,6 +177,9 @@ private:
   }
 
   DeviceContextPtr context_;
+  Kind kind_;
+  std::string directory_;
+  bool fused_;
 };
 
 } // namespace
@@ -757,10 +795,25 @@ DayanEp::GetCapabilityImpl(OrtEp *ep_ptr, const OrtGraph *graph_ptr,
   Ort::ConstGraph graph{graph_ptr};
   const auto nodes = graph.GetNodes();
   std::unordered_set<size_t> fused_node_ids;
+  if (!ep.config_.yolov8n_fp16_dir.empty()) {
+    const auto yolov8n = MatchYolov8n(graph);
+    if (yolov8n) {
+      VerifyYolov8nFp16Model(graph.GetModelPath());
+      std::vector<const OrtNode *> fusion_nodes(yolov8n->begin(), yolov8n->end());
+      OrtNodeFusionOptions fusion_options{};
+      fusion_options.ort_version_supported = ORT_API_VERSION;
+      fusion_options.drop_constant_initializers = true;
+      return ep.ep_api_.EpGraphSupportInfo_AddNodesToFuse(support_info, fusion_nodes.data(),
+                                                          fusion_nodes.size(), &fusion_options);
+    }
+    return nullptr;
+  }
   if (ep.IsOperatorEnabled("Silu")) {
     for (const auto &node : nodes) {
+      if (fused_node_ids.count(node.GetId()) != 0)
+        continue;
       const auto sigmoid = MatchSiluPattern(node);
-      if (!sigmoid)
+      if (!sigmoid || fused_node_ids.count(sigmoid->GetId()) != 0)
         continue;
       // A node explicitly excluded from this EP must not be claimed through
       // fusion either. Keep the existing enabled_ops=Silu shorthand intact.
@@ -822,6 +875,12 @@ OrtStatus *ORT_API_CALL DayanEp::CompileImpl(
   for (size_t index = 0; index < count; ++index) {
     Ort::ConstGraph graph{graph_ptrs[index]};
     const auto nodes = graph.GetNodes();
+    Ort::ConstNode fused_node{fused_nodes[index]};
+    const auto fused_inputs = fused_node.GetInputs();
+    const auto fused_outputs = fused_node.GetOutputs();
+    if (fused_inputs.size() != 1 || fused_outputs.size() != 1 || fused_node.GetEpName() != ep.name_) {
+      return Ort::GetApi().CreateStatus(ORT_EP_FAIL, "Dayan Compile received a subgraph it cannot take");
+    }
     const size_t sigmoid_count =
         std::count_if(nodes.begin(), nodes.end(), [](const auto &node) {
           return node.GetOperatorType() == "Sigmoid";
@@ -830,16 +889,16 @@ OrtStatus *ORT_API_CALL DayanEp::CompileImpl(
         std::count_if(nodes.begin(), nodes.end(), [](const auto &node) {
           return node.GetOperatorType() == "Mul";
         });
-    Ort::ConstNode fused_node{fused_nodes[index]};
-    if (nodes.size() != 2 || sigmoid_count != 1 || mul_count != 1 ||
-        fused_node.GetInputs().size() != 1 ||
-        fused_node.GetOutputs().size() != 1 ||
-        fused_node.GetEpName() != ep.name_) {
-      return Ort::GetApi().CreateStatus(
-          ORT_EP_FAIL, "Dayan Compile expected a Sigmoid+Mul SiLU subgraph");
-    }
-    node_compute_infos[index] =
-        new SiluNodeComputeInfo(ep.device_context_);
+    const bool silu = nodes.size() == 2 && sigmoid_count == 1 && mul_count == 1;
+
+    const bool yolov8n = nodes.size() >= 3 && !ep.config_.yolov8n_fp16_dir.empty() &&
+                         FloatTensorShape(fused_inputs[0]) == std::vector<int64_t>{1, 3, 640, 640} &&
+                         FloatTensorShape(fused_outputs[0]) == std::vector<int64_t>{1, 84, 8400};
+    if (!silu && !yolov8n)
+      return Ort::GetApi().CreateStatus(ORT_EP_FAIL, "Dayan Compile expected a SiLU subgraph or YOLOv8n");
+    node_compute_infos[index] = new FusedNodeComputeInfo(
+        ep.device_context_, yolov8n ? FusedNodeComputeInfo::Kind::kYolov8n : FusedNodeComputeInfo::Kind::kSilu,
+        yolov8n ? ep.config_.yolov8n_fp16_dir : std::string(), ep.config_.yolov8n_fused);
     if (ep_context_nodes != nullptr)
       ep_context_nodes[index] = nullptr;
   }
@@ -853,7 +912,57 @@ void ORT_API_CALL DayanEp::ReleaseNodeComputeInfosImpl(
   if (node_compute_infos == nullptr)
     return;
   for (size_t index = 0; index < count; ++index)
-    delete static_cast<SiluNodeComputeInfo *>(node_compute_infos[index]);
+    delete static_cast<FusedNodeComputeInfo *>(node_compute_infos[index]);
+}
+
+std::optional<std::vector<Ort::ConstNode>> DayanEp::MatchYolov8n(const Ort::ConstGraph &graph) {
+  const auto inputs = graph.GetInputs();
+  if (inputs.size() != 1 || FloatTensorShape(inputs[0]) != std::vector<int64_t>{1, 3, 640, 640})
+    return std::nullopt;
+  const auto nodes = graph.GetNodes();
+  std::optional<Ort::ConstNode> output_node;
+  std::string last_output;
+  for (const auto &node : nodes)
+    for (const auto &output : node.GetOutputs())
+      if (output != nullptr && FloatTensorShape(output) == std::vector<int64_t>{1, 84, 8400}) {
+        if (output_node)
+          return std::nullopt;
+        output_node = node;
+        last_output = output.GetName();
+      }
+  if (!output_node)
+    return std::nullopt;
+  std::vector<Ort::ConstNode> fusion;
+  std::unordered_set<size_t> ids;
+  const auto walk = [&](const auto &self, const Ort::ConstNode &node) -> void {
+    if (!ids.insert(node.GetId()).second)
+      return;
+    fusion.push_back(node);
+    const auto behind = [&](const Ort::ConstValueInfo &value) {
+      if (value == nullptr)
+        return;
+      const auto producer = value.GetProducerNode();
+      if (producer.node != nullptr)
+        self(self, producer.node);
+    };
+    for (const auto &value : node.GetInputs())
+      behind(value);
+    for (const auto &value : node.GetImplicitInputs())
+      behind(value);
+  };
+  walk(walk, *output_node);
+  for (const auto &node : fusion)
+    for (const auto &output : node.GetOutputs()) {
+      if (output == nullptr)
+        continue;
+      const bool leaves = output.GetName() == last_output;
+      if (!leaves && output.IsGraphOutput())
+        return std::nullopt;
+      for (const auto &consumer : output.GetConsumers())
+        if (consumer.node != nullptr && !ids.count(consumer.node.GetId()) && !leaves)
+          return std::nullopt;
+    }
+  return fusion;
 }
 
 OrtStatus *ORT_API_CALL DayanEp::GetKernelRegistryImpl(

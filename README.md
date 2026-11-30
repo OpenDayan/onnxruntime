@@ -82,30 +82,32 @@ cmake ../.. \
 make -j8
 ```
 
-## 4. 启动模拟器与 dayan_server
+## 4. 启动和检查设备
 
-### RTL 模拟
+已有服务直接使用它的 socket。新开 RTL 时先设置 `RTLSIM_ROOT` 和 `DAYAN_ROOT`：
 
 ```bash
+export DAYAN_TC_SESSION="yolov8n-rtl-$$"
+export DAYAN_SERVER_SOCKET="/tmp/${DAYAN_TC_SESSION}.sock"
 bash scripts/start_rtl_sim.sh
 ```
 
-`DAYAN_SERVER_SOCKET`、`DAYAN_SERVER_LOG`、`DAYAN_XDMA_DEVICE_DIR`
-分别覆盖设备 socket、日志和 XDMA 目录。测试通过 `DAYAN_SERVER_SOCKET`
-连接 dayan_server。
-
-### 模拟器（dayan-emu）
-
-先构建 dayan-emu 配套的定制 QEMU：
+启动 `dayan-emu`（先设置 `DAYAN_EMU_DIR`）：
 
 ```bash
-make -C "${DAYAN_EMU_DIR}" qemu NPU_QEMU_JOBS=8
-make -C "${DAYAN_EMU_DIR}" -j4 NPU_QEMU_JOBS=8
+make -C "$DAYAN_EMU_DIR" qemu NPU_QEMU_JOBS=8
+make -C "$DAYAN_EMU_DIR" -j4 NPU_QEMU_JOBS=8
 bash scripts/start_emu_sim.sh
 ```
 
-模拟器启动脚本以前台运行，默认四核、`core-mask=0xf`、4096 MiB DRAM，
-统一模拟器、QEMU 和 Server 的内存配置。
+RTL 或 FPGA 的在线检查（先按 Dayan 的 `demo/networks/yolov8n/README.md` 构建工具）：
+
+```bash
+export DAYAN_SERVER_SOCKET="${DAYAN_SERVER_SOCKET:-/tmp/dayan-server.sock}"
+timeout 10s "$DAYAN_ROOT/build/yolov8n/yolov8n" --check-device
+```
+
+退出码 `0` 且输出 `Dayan online` 表示拓扑查询成功。RTL 和 FPGA 已实测在线；整网只在 FPGA Tiny 单核（768 KiB URAM）验证。查询不启动内核。
 
 ## 5. 测试
 
@@ -114,17 +116,31 @@ bash scripts/run_dayan_tests.sh                 # 全部(direct+EP 各一遍)
 bash scripts/run_dayan_tests.sh <op> [<op> ...] # 只跑指定算子
 ```
 
-## 6. YOLOv8n 测试
+## 6. YOLOv8n FP16 单启动测试
+
+使用包含配套 YOLOv8n 源码的 `dayan-base:rvtv2/stable`，完成第 3、4 节。
 
 ```bash
-bash scripts/run_dayan_tests.sh yolov8n          # bus.jpg + manual 后处理(默认)
-bash scripts/run_dayan_tests.sh yolov8n-official # bus.jpg + 官方后处理
+bash tests/operators/yolov8n/prepare.sh
+MODEL="$PWD/build/yolov8n/yolov8n_manual.onnx"
+DATA="$PWD/build/yolov8n/images/bus/data"
+FIXTURE="$PWD/build/yolov8n/fp16-fixture"
+python3 "$DAYAN_ROOT/demo/networks/yolov8n/pack_yolov8n_fixture.py" \
+  --model "$MODEL" --out "$FIXTURE"
 ```
 
-CPU/NPU 检测结果逐框对比,并生成画框图片:
+只接受匹配的 manual ONNX。若指纹不符，换配套模型；打包与测试用同一个 `MODEL`。改过 `DAYAN_YOLO_IMAGE` 时，同步修改 `DATA`。
 
-- 预处理输入:`build/yolov8n/images/<图名>/data/`
-- 检测结果与图片:`build/yolov8n/images/<图名>_<后处理>/results/`
+```bash
+BUILD_DIR="${BUILD_DIR:-$PWD/build/dayan-migration}"
+for mode in fused seq; do
+  DAYAN_YOLOV8N_FP16_CYCLES=1 "$BUILD_DIR/test_dayan_yolov8n" --smoke \
+    --model "$MODEL" --plugin "$BUILD_DIR/libdayan_ep.so" \
+    --kernel-elf "${DAYAN_KERNEL_ELF:-dummy}" --data-dir "$DATA" \
+    --yolov8n-fp16-dir "$FIXTURE" --yolov8n-mode "$mode"
+done
+```
 
-默认测试图为 `tests/assets/bus.jpg`(另附 zidane.jpg)。可通过
-`DAYAN_YOLO_IMAGE=/path/to/image.jpg` 指定其他测试图片。
+检查 `launches=1`。去掉 `--smoke` 才跑严格 FP32 检测对比；只查分区用 `--assignment-only`。
+
+旧路径：不设 `YOLO_FP16_DIR`，运行 `bash scripts/run_dayan_tests.sh yolov8n` 或 `bash scripts/run_dayan_tests.sh yolov8n-official`。
