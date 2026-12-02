@@ -22,7 +22,7 @@
 #   --direct-ops  测试代表算子并外推整网周期，需要 TestCluster 的 tmux 会话。
 #   --conv SPEC   IN:W:STRIDE:PAD，例如 1,3,15,17:5,3,3,3:2,2:1,1。
 #   --out DIR     direct-ops 结果目录。
-#   op            只运行指定算子，如 add、matmul、yolov8n-official。
+#   op            只运行指定算子，如 add、matmul、yolov8n。
 #
 # DAYAN_SERVER_SOCKET 指定 dayan_server socket；DAYAN_YOLO_IMAGE 指定测试图片。
 set -u

@@ -20,17 +20,12 @@ import ast
 import json
 from pathlib import Path
 
-import cv2
 import numpy as np
 import onnx
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageOps
 
 
-def tensor_shape(value: onnx.ValueInfoProto) -> list[int]:
-    return [dimension.dim_value for dimension in value.type.tensor_type.shape.dim]
-
-
-def class_names(model: onnx.ModelProto) -> dict[int, str]:
+def class_names(model: onnx.ModelProto) -> dict[str, str]:
     metadata = {entry.key: entry.value for entry in model.metadata_props}
     value = metadata.get("names", "")
     if not value:
@@ -38,84 +33,7 @@ def class_names(model: onnx.ModelProto) -> dict[int, str]:
     parsed = ast.literal_eval(value)
     if not isinstance(parsed, dict):
         raise ValueError("ONNX metadata 'names' must be a dictionary")
-    return {int(key): str(name) for key, name in parsed.items()}
-
-
-def prepare(args: argparse.Namespace) -> None:
-    model = onnx.load(args.model)
-    onnx.checker.check_model(model)
-    if len(model.graph.input) != 1:
-        raise ValueError("YOLOv8n model must have one input")
-    shape = tensor_shape(model.graph.input[0])
-    if (len(shape) != 4 or shape[:2] != [1, 3]
-            or any(d <= 0 or d % 32 for d in shape[2:])):
-        raise ValueError(
-            f"YOLOv8n input must be static [1,3,H,W] with positive "
-            f"multiples-of-32 spatial dimensions, got {shape}"
-        )
-    if model.graph.input[0].type.tensor_type.elem_type != onnx.TensorProto.FLOAT:
-        raise ValueError("YOLOv8n input must be FP32")
-
-    image = cv2.imread(str(args.image))
-    if image is None:
-        raise ValueError(f"cannot read image: {args.image}")
-    original_height, original_width = image.shape[:2]
-    input_height, input_width = shape[2], shape[3]
-    scale = min(input_width / original_width, input_height / original_height)
-    resized_width = round(original_width * scale)
-    resized_height = round(original_height * scale)
-    resized = cv2.resize(
-        image, (resized_width, resized_height), interpolation=cv2.INTER_LINEAR
-    )
-
-    pad_width = input_width - resized_width
-    pad_height = input_height - resized_height
-    left = round(pad_width / 2 - 0.1)
-    right = round(pad_width / 2 + 0.1)
-    top = round(pad_height / 2 - 0.1)
-    bottom = round(pad_height / 2 + 0.1)
-    letterboxed = cv2.copyMakeBorder(
-        resized,
-        top,
-        bottom,
-        left,
-        right,
-        cv2.BORDER_CONSTANT,
-        value=(114, 114, 114),
-    )
-    if letterboxed.shape[:2] != (input_height, input_width):
-        raise RuntimeError("letterbox produced an unexpected image size")
-
-    input_data = letterboxed[:, :, ::-1].transpose(2, 0, 1)
-    input_data = np.ascontiguousarray(input_data, dtype=np.float32) / np.float32(255.0)
-    input_data = input_data[np.newaxis, ...]
-
-    args.output_dir.mkdir(parents=True, exist_ok=True)
-    input_name = model.graph.input[0].name
-    input_data.tofile(args.output_dir / f"{input_name}.bin")
-    metadata = {
-        "image_path": str(args.image.resolve()),
-        "input_name": input_name,
-        "original_width": original_width,
-        "original_height": original_height,
-        "input_width": input_width,
-        "input_height": input_height,
-        "resized_width": resized_width,
-        "resized_height": resized_height,
-        "scale": scale,
-        "scale_x": resized_width / original_width,
-        "scale_y": resized_height / original_height,
-        "pad_x": left,
-        "pad_y": top,
-        "class_names": class_names(model),
-    }
-    (args.output_dir / "image_meta.json").write_text(
-        json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
-    print(
-        f"image={args.image.name} original={original_width}x{original_height} "
-        f"input={input_width}x{input_height}"
-    )
+    return {str(key): str(name) for key, name in parsed.items()}
 
 
 def xyxy_detection(detection: dict, metadata: dict, box_format: str) -> dict:
@@ -146,58 +64,6 @@ def xyxy_detection(detection: dict, metadata: dict, box_format: str) -> dict:
     }
 
 
-def box_iou(left: list[float], right: list[float]) -> float:
-    intersection_width = max(0.0, min(left[2], right[2]) - max(left[0], right[0]))
-    intersection_height = max(0.0, min(left[3], right[3]) - max(left[1], right[1]))
-    intersection = intersection_width * intersection_height
-    left_area = max(0.0, left[2] - left[0]) * max(0.0, left[3] - left[1])
-    right_area = max(0.0, right[2] - right[0]) * max(0.0, right[3] - right[1])
-    union = left_area + right_area - intersection
-    return intersection / union if union > 0 else 0.0
-
-
-def match_detections(cpu: list[dict], dayan: list[dict], threshold: float) -> dict:
-    unmatched_dayan = set(range(len(dayan)))
-    matches = []
-    unmatched_cpu = []
-    for cpu_index, cpu_detection in enumerate(cpu):
-        candidates = [
-            (box_iou(cpu_detection["box"], dayan[index]["box"]), index)
-            for index in unmatched_dayan
-            if dayan[index]["class_id"] == cpu_detection["class_id"]
-        ]
-        best_iou, best_index = max(candidates, default=(0.0, -1))
-        if best_index < 0 or best_iou < threshold:
-            unmatched_cpu.append(cpu_index)
-            continue
-        unmatched_dayan.remove(best_index)
-        matches.append(
-            {
-                "cpu_index": cpu_index,
-                "dayan_index": best_index,
-                "class_id": cpu_detection["class_id"],
-                "iou": best_iou,
-                "score_abs_diff": abs(
-                    cpu_detection["score"] - dayan[best_index]["score"]
-                ),
-            }
-        )
-    ious = [match["iou"] for match in matches]
-    score_diffs = [match["score_abs_diff"] for match in matches]
-    return {
-        "cpu_count": len(cpu),
-        "dayan_count": len(dayan),
-        "matched": len(matches),
-        "unmatched_cpu": unmatched_cpu,
-        "unmatched_dayan": sorted(unmatched_dayan),
-        "mean_iou": float(np.mean(ious)) if ious else 0.0,
-        "min_iou": min(ious, default=0.0),
-        "iou_at_least_0_95": sum(value >= 0.95 for value in ious),
-        "max_score_abs_diff": max(score_diffs, default=0.0),
-        "matches": matches,
-    }
-
-
 def draw_detections(image: Image.Image, detections: list[dict], names: dict, color) -> None:
     drawer = ImageDraw.Draw(image)
     for detection in detections:
@@ -214,48 +80,28 @@ def draw_detections(image: Image.Image, detections: list[dict], names: dict, col
 def draw(args: argparse.Namespace) -> None:
     metadata = json.loads(args.metadata.read_text(encoding="utf-8"))
     results = json.loads(args.results.read_text(encoding="utf-8"))
-    image = Image.open(metadata["image_path"]).convert("RGB")
+    image = ImageOps.exif_transpose(Image.open(metadata["image_path"])).convert("RGB")
 
     box_format = results.get("box_format", "cxcywh")
-    cpu = [xyxy_detection(item, metadata, box_format) for item in results["cpu"]]
-    dayan = [
-        xyxy_detection(item, metadata, box_format)
-        for item in results.get("dayan", [])
-    ]
-    comparison = (
-        match_detections(cpu, dayan, args.match_iou)
-        if "dayan" in results
-        else {"cpu_count": len(cpu)}
-    )
-    comparison["cpu"] = cpu
-    comparison["dayan"] = dayan
-
+    detections = {name: [xyxy_detection(item, metadata, box_format) for item in results[name]]
+                  for name in ("cpu", "dayan") if name in results}
     args.output_dir.mkdir(parents=True, exist_ok=True)
     stem = Path(metadata["image_path"]).stem
-    names = metadata.get("class_names", {})
-    cpu_image = image.copy()
-    draw_detections(cpu_image, cpu, names, (0, 180, 0))
-    cpu_image.save(args.output_dir / f"{stem}_cpu.jpg", quality=95)
-    if "dayan" in results:
-        dayan_image = image.copy()
-        overlay_image = image.copy()
-        draw_detections(dayan_image, dayan, names, (255, 0, 0))
-        draw_detections(overlay_image, cpu, names, (0, 180, 0))
-        draw_detections(overlay_image, dayan, names, (255, 0, 0))
-        dayan_image.save(args.output_dir / f"{stem}_dayan.jpg", quality=95)
-        overlay_image.save(args.output_dir / f"{stem}_overlay.jpg", quality=95)
+    names = class_names(onnx.load(args.model)) if args.model else metadata.get("class_names", {})
+    colors = {"cpu": (0, 180, 0), "dayan": (255, 0, 0)}
+    for name, boxes in detections.items():
+        rendered = image.copy()
+        draw_detections(rendered, boxes, names, colors[name])
+        rendered.save(args.output_dir / f"{stem}_{name}.jpg", quality=95)
+    if len(detections) == 2:
+        overlay = image.copy()
+        for name, boxes in detections.items():
+            draw_detections(overlay, boxes, names, colors[name])
+        overlay.save(args.output_dir / f"{stem}_overlay.jpg", quality=95)
+    payload = {**detections, **{f"{name}_count": len(boxes) for name, boxes in detections.items()}}
     (args.output_dir / "comparison.json").write_text(
-        json.dumps(comparison, ensure_ascii=False, indent=2), encoding="utf-8"
+        json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
     )
-    if "dayan" in results:
-        print(
-            f"detections cpu={comparison['cpu_count']} "
-            f"dayan={comparison['dayan_count']} matched={comparison['matched']} "
-            f"mean_iou={comparison['mean_iou']:.6g} "
-            f"max_score_abs_diff={comparison['max_score_abs_diff']:.6g}"
-        )
-    else:
-        print(f"detections cpu={comparison['cpu_count']}")
     print(f"images={args.output_dir}")
 
 
@@ -263,17 +109,11 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    prepare_parser = subparsers.add_parser("prepare")
-    prepare_parser.add_argument("--model", type=Path, required=True)
-    prepare_parser.add_argument("--image", type=Path, required=True)
-    prepare_parser.add_argument("--output-dir", type=Path, required=True)
-    prepare_parser.set_defaults(function=prepare)
-
     draw_parser = subparsers.add_parser("draw")
+    draw_parser.add_argument("--model", type=Path)
     draw_parser.add_argument("--metadata", type=Path, required=True)
     draw_parser.add_argument("--results", type=Path, required=True)
     draw_parser.add_argument("--output-dir", type=Path, required=True)
-    draw_parser.add_argument("--match-iou", type=float, default=0.5)
     draw_parser.set_defaults(function=draw)
 
     args = parser.parse_args()

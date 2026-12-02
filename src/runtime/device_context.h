@@ -154,8 +154,8 @@ public:
   void RunGatherNd(const int64_t *, const int64_t *, int64_t *,
                    const GatherNdShape &);
 
-  uint64_t RunYolov8nFp16(const float *image, float *predictions, const std::string &directory,
-                          bool fused = true, unsigned pipeline_depth = 1);
+  uint64_t RunYolov8nFp16(const uint16_t *image, float *predictions, const std::string &directory,
+                          unsigned pipeline_depth = 1);
 
   const std::string &kernel_elf() const noexcept { return kernel_elf_; }
   bool cpu_bf16_conv_reference() const noexcept {
@@ -192,7 +192,6 @@ private:
   std::mutex mutex_;
   std::shared_ptr<Yolov8nFp16Runner> yolov8n_fp16_;
   std::string yolov8n_directory_;
-  bool yolov8n_fused_ = true;
   unsigned yolov8n_pipeline_depth_ = 1;
 };
 

@@ -35,9 +35,9 @@ class DayanDeviceBuffer;
 
 class Yolov8nFp16Runner final {
 public:
-  Yolov8nFp16Runner(const std::string &directory, bool fused, unsigned depth);
+  Yolov8nFp16Runner(const std::string &directory, unsigned depth);
   ~Yolov8nFp16Runner();
-  uint64_t Run(const float *image, float *predictions);
+  uint64_t Run(const uint16_t *image, float *predictions);
 
 private:
   struct Startup;
@@ -48,15 +48,15 @@ private:
   };
   unsigned AcquireSlot();
   void ReleaseSlot(unsigned index, bool success);
-  uint64_t RunSlot(unsigned index, const float *image, float *predictions);
+  uint64_t RunSlot(unsigned index, const uint16_t *image, float *predictions);
 
   // Host DMA memory must outlive the owned Runtime, including on errors.
   std::unique_ptr<Startup> startup_;
   std::vector<std::unique_ptr<HostSlot>> host_slots_;
+  const uint32_t kernel_timeout_ms_;
   DayanRuntime runtime_;
-  const bool fused_;
   const unsigned depth_;
-  std::unique_ptr<DayanDeviceBuffer> weights_, dfl_, seq_plan_, spill_;
+  std::unique_ptr<DayanDeviceBuffer> weights_, dfl_, spill_, raw_predictions_;
   std::vector<std::unique_ptr<DeviceSlot>> device_slots_;
   std::unique_ptr<npu_stream_t, DestroyStream> upload_, download_;
   std::mutex slots_mutex_, dma_submit_mutex_;

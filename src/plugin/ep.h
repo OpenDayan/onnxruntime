@@ -37,7 +37,6 @@ public:
     std::unordered_set<std::string> disabled_ops;
 
     std::string yolov8n_fp16_dir;
-    bool yolov8n_fused = true;
     unsigned yolov8n_pipeline_depth = 1;
     uint32_t device_id{};
   };

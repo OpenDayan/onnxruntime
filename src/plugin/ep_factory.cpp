@@ -194,17 +194,11 @@ OrtStatus *ORT_API_CALL DayanEpFactory::CreateEpImpl(
       *session_options, std::string(kOptionPrefix) + "disabled_ops", ""), "disabled_ops");
   config.yolov8n_fp16_dir =
       GetSessionOption(*session_options, std::string(kOptionPrefix) + "yolov8n_fp16_dir", "");
-  const auto yolo_mode =
-      GetSessionOption(*session_options, std::string(kOptionPrefix) + "yolov8n_mode", "fused");
-  if (yolo_mode != "fused" && yolo_mode != "seq")
-    return Ort::GetApi().CreateStatus(ORT_INVALID_ARGUMENT, "yolov8n_mode must be fused or seq");
-  config.yolov8n_fused = yolo_mode == "fused";
   const auto depth = GetSessionOption(
       *session_options, std::string(kOptionPrefix) + "yolov8n_fp16_pipeline_depth", "1");
-  if (depth.size() != 1 || depth[0] < '1' || depth[0] > '0' + kYolov8nFp16MaxPipelineDepth ||
-      (!config.yolov8n_fused && depth != "1"))
+  if (depth.size() != 1 || depth[0] < '1' || depth[0] > '0' + kYolov8nFp16MaxPipelineDepth)
     return Ort::GetApi().CreateStatus(ORT_INVALID_ARGUMENT,
-        "yolov8n_fp16_pipeline_depth must be 1-8 (seq requires 1)");
+        "yolov8n_fp16_pipeline_depth must be 1-8");
   config.yolov8n_pipeline_depth = static_cast<unsigned>(depth[0] - '0');
   if (config.kernel_elf.empty()) {
     return factory.api_.CreateStatus(ORT_INVALID_ARGUMENT,

@@ -19,8 +19,10 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <memory>
 #include <optional>
+#include <string_view>
 #include <unordered_set>
 #include <vector>
 
@@ -87,12 +89,13 @@ bool IsNmsShapeCompatible(const std::vector<int64_t> &boxes,
   return boxes[1] <= 0 || scores[2] <= 0 || boxes[1] == scores[2];
 }
 
-std::vector<int64_t> FloatTensorShape(const Ort::ConstValueInfo &value) {
+std::vector<int64_t> FloatTensorShape(const Ort::ConstValueInfo &value,
+                                      ONNXTensorElementDataType element_type = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) {
   const auto type = value.TypeInfo();
   if (type.GetONNXType() != ONNX_TYPE_TENSOR)
     return {};
   const auto info = type.GetTensorTypeAndShapeInfo();
-  if (info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT)
+  if (info.GetElementType() != element_type)
     return {};
   return info.GetShape();
 }
@@ -101,9 +104,9 @@ class FusedNodeComputeInfo final : public OrtNodeComputeInfo {
 public:
   enum class Kind { kSilu, kYolov8n };
 
-  FusedNodeComputeInfo(DeviceContextPtr context, Kind kind, std::string directory, bool fused,
+  FusedNodeComputeInfo(DeviceContextPtr context, Kind kind, std::string directory,
                        unsigned pipeline_depth)
-      : context_(std::move(context)), kind_(kind), directory_(std::move(directory)), fused_(fused),
+      : context_(std::move(context)), kind_(kind), directory_(std::move(directory)),
         pipeline_depth_(pipeline_depth) {
     ort_version_supported = ORT_API_VERSION;
     CreateState = CreateStateImpl;
@@ -126,23 +129,27 @@ private:
   }
 
   static OrtStatus *RunYolov8n(OrtKernelContext *kernel_context, DeviceContext &context,
-                               const std::string &directory, bool fused, unsigned pipeline_depth) {
+                               const std::string &directory, unsigned pipeline_depth) {
     Ort::KernelContext ort_context(kernel_context);
     const Ort::ConstValue input = ort_context.GetInput(0);
     const auto info = input.GetTensorTypeAndShapeInfo();
-    if (info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
-        info.GetShape() != std::vector<int64_t>{1, 3, 640, 640}) {
-      throw std::invalid_argument("Dayan YOLOv8n FP16 requires an FP32 [1,3,640,640] input");
+    if (info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 ||
+        info.GetShape() != std::vector<int64_t>{1, 640, 640, 3}) {
+      throw std::invalid_argument("Dayan YOLOv8n requires an FP16 [1,640,640,3] RGB input");
     }
-    Ort::UnownedValue output = ort_context.GetOutput(0, std::vector<int64_t>{1, 84, 8400});
-    const auto start = std::chrono::steady_clock::now();
-    const auto cycles = context.RunYolov8nFp16(input.GetTensorData<float>(), output.GetTensorMutableData<float>(),
-                                               directory, fused, pipeline_depth);
-    if (std::getenv("DAYAN_YOLOV8N_FP16_CYCLES") != nullptr) {
+    Ort::UnownedValue output = ort_context.GetOutput(0, std::vector<int64_t>{1, 300, 6});
+    const char *debug_option = std::getenv("DAYAN_YOLOV8N_FP16_DEBUG");
+    const bool debug = debug_option != nullptr && std::string_view(debug_option) == "1";
+    const auto start = debug ? std::chrono::steady_clock::now()
+                             : std::chrono::steady_clock::time_point{};
+    const auto *rgb = static_cast<const uint16_t *>(input.GetTensorRawData());
+    const auto cycles = context.RunYolov8nFp16(rgb, output.GetTensorMutableData<float>(),
+                                               directory, pipeline_depth);
+    if (debug) {
       const auto wall =
           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-      std::fprintf(stderr, "yolov8n_fp16 mode=%s launches=1 cycles=%llu wall_ms=%.3f\n",
-                   fused ? "fused" : "seq", static_cast<unsigned long long>(cycles), wall);
+      std::fprintf(stderr, "yolov8n_fp16 launches=1 cycles=%llu wall_ms=%.3f\n",
+                   static_cast<unsigned long long>(cycles), wall);
     }
     return nullptr;
   }
@@ -156,7 +163,7 @@ private:
     auto &self = *static_cast<FusedNodeComputeInfo *>(compute_info);
     auto &context = **static_cast<DeviceContextPtr *>(compute_state);
     if (self.kind_ == Kind::kYolov8n)
-      return RunYolov8n(kernel_context, context, self.directory_, self.fused_, self.pipeline_depth_);
+      return RunYolov8n(kernel_context, context, self.directory_, self.pipeline_depth_);
     Ort::KernelContext ort_context(kernel_context);
     const Ort::ConstValue input = ort_context.GetInput(0);
     const auto info = input.GetTensorTypeAndShapeInfo();
@@ -181,7 +188,6 @@ private:
   DeviceContextPtr context_;
   Kind kind_;
   std::string directory_;
-  bool fused_;
   unsigned pipeline_depth_;
 };
 
@@ -895,13 +901,14 @@ OrtStatus *ORT_API_CALL DayanEp::CompileImpl(
     const bool silu = nodes.size() == 2 && sigmoid_count == 1 && mul_count == 1;
 
     const bool yolov8n = nodes.size() >= 3 && !ep.config_.yolov8n_fp16_dir.empty() &&
-                         FloatTensorShape(fused_inputs[0]) == std::vector<int64_t>{1, 3, 640, 640} &&
-                         FloatTensorShape(fused_outputs[0]) == std::vector<int64_t>{1, 84, 8400};
+                         FloatTensorShape(fused_inputs[0], ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16) ==
+                             std::vector<int64_t>{1, 640, 640, 3} &&
+                         FloatTensorShape(fused_outputs[0]) == std::vector<int64_t>{1, 300, 6};
     if (!silu && !yolov8n)
       return Ort::GetApi().CreateStatus(ORT_EP_FAIL, "Dayan Compile expected a SiLU subgraph or YOLOv8n");
     node_compute_infos[index] = new FusedNodeComputeInfo(
         ep.device_context_, yolov8n ? FusedNodeComputeInfo::Kind::kYolov8n : FusedNodeComputeInfo::Kind::kSilu,
-        yolov8n ? ep.config_.yolov8n_fp16_dir : std::string(), ep.config_.yolov8n_fused,
+        yolov8n ? ep.config_.yolov8n_fp16_dir : std::string(),
         ep.config_.yolov8n_pipeline_depth);
     if (ep_context_nodes != nullptr)
       ep_context_nodes[index] = nullptr;
@@ -921,52 +928,15 @@ void ORT_API_CALL DayanEp::ReleaseNodeComputeInfosImpl(
 
 std::optional<std::vector<Ort::ConstNode>> DayanEp::MatchYolov8n(const Ort::ConstGraph &graph) {
   const auto inputs = graph.GetInputs();
-  if (inputs.size() != 1 || FloatTensorShape(inputs[0]) != std::vector<int64_t>{1, 3, 640, 640})
+  const auto outputs = graph.GetOutputs();
+  if (inputs.size() != 1 || outputs.size() != 1 ||
+      FloatTensorShape(inputs[0], ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16) !=
+          std::vector<int64_t>{1, 640, 640, 3} ||
+      FloatTensorShape(outputs[0]) != std::vector<int64_t>{1, 300, 6})
     return std::nullopt;
-  const auto nodes = graph.GetNodes();
-  std::optional<Ort::ConstNode> output_node;
-  std::string last_output;
-  for (const auto &node : nodes)
-    for (const auto &output : node.GetOutputs())
-      if (output != nullptr && FloatTensorShape(output) == std::vector<int64_t>{1, 84, 8400}) {
-        if (output_node)
-          return std::nullopt;
-        output_node = node;
-        last_output = output.GetName();
-      }
-  if (!output_node)
-    return std::nullopt;
-  std::vector<Ort::ConstNode> fusion;
-  std::unordered_set<size_t> ids;
-  const auto walk = [&](const auto &self, const Ort::ConstNode &node) -> void {
-    if (!ids.insert(node.GetId()).second)
-      return;
-    fusion.push_back(node);
-    const auto behind = [&](const Ort::ConstValueInfo &value) {
-      if (value == nullptr)
-        return;
-      const auto producer = value.GetProducerNode();
-      if (producer.node != nullptr)
-        self(self, producer.node);
-    };
-    for (const auto &value : node.GetInputs())
-      behind(value);
-    for (const auto &value : node.GetImplicitInputs())
-      behind(value);
-  };
-  walk(walk, *output_node);
-  for (const auto &node : fusion)
-    for (const auto &output : node.GetOutputs()) {
-      if (output == nullptr)
-        continue;
-      const bool leaves = output.GetName() == last_output;
-      if (!leaves && output.IsGraphOutput())
-        return std::nullopt;
-      for (const auto &consumer : output.GetConsumers())
-        if (consumer.node != nullptr && !ids.count(consumer.node.GetId()) && !leaves)
-          return std::nullopt;
-    }
-  return fusion;
+  // The exact model is hash-checked by GetCapability before this partition is accepted.
+  // Claim the tail as well: the device returns the padded final detections directly.
+  return graph.GetNodes();
 }
 
 OrtStatus *ORT_API_CALL DayanEp::GetKernelRegistryImpl(

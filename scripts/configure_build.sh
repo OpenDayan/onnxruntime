@@ -19,6 +19,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_DIR="${BUILD_DIR:-${ROOT_DIR}/build/dayan-migration}"
+export DAYAN_KERNEL_OBJECT_DIR="${DAYAN_KERNEL_OBJECT_DIR:-${BUILD_DIR}/kernels}"
 CMAKE_COMMAND="${CMAKE_COMMAND:-cmake}"
 
 "${ROOT_DIR}/scripts/fetch_onnxruntime_sdk.sh"
@@ -28,7 +29,7 @@ CMAKE_COMMAND="${CMAKE_COMMAND:-cmake}"
   -DCMAKE_BUILD_TYPE=RelWithDebInfo \
   -DDAYAN_ROOT="${DAYAN_ROOT:?set DAYAN_ROOT to the dayan-base repository root}" \
   -DDAYAN_RUNTIME_ROOT="${DAYAN_RUNTIME_ROOT:-${DAYAN_ROOT}}" \
-  -DDAYAN_KERNEL_OBJECT_DIR="${DAYAN_KERNEL_OBJECT_DIR:-${DAYAN_ROOT}/build/demo/onnx}" \
+  -DDAYAN_KERNEL_OBJECT_DIR="${DAYAN_KERNEL_OBJECT_DIR}" \
   -DONNXRUNTIME_ROOT="${ROOT_DIR}/build/ort-sdk" \
   -DONNXRUNTIME_LIB_DIR="${ROOT_DIR}/build/ort-sdk/lib"
 "${CMAKE_COMMAND}" --build "${BUILD_DIR}" --parallel "${JOBS:-8}"

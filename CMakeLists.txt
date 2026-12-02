@@ -59,13 +59,11 @@ else()
   set(DAYAN_RUNTIME_LIBRARY "${DAYAN_RUNTIME_ROOT}/build/host/driver/libDayanRuntime.a")
 endif()
 
-foreach(root IN ITEMS yolov8n_seq yolov8n_fused yolov8n_plan)
-  set(object "${DAYAN_KERNEL_OBJECT_DIR}/${root}.o")
-  if(NOT EXISTS "${object}")
-    message(FATAL_ERROR "Missing ${root}: rebuild device objects with scripts/build_dayan_kernels.sh")
-  endif()
-  list(APPEND DAYAN_KERNEL_OBJECTS "${object}")
-endforeach()
+set(YOLOV8N_FP16_KERNEL_OBJECT "${DAYAN_KERNEL_OBJECT_DIR}/yolov8n_fp16.o")
+if(NOT EXISTS "${YOLOV8N_FP16_KERNEL_OBJECT}")
+  message(FATAL_ERROR "Missing yolov8n_fp16: rebuild device objects with scripts/build_dayan_kernels.sh")
+endif()
+list(APPEND DAYAN_KERNEL_OBJECTS "${YOLOV8N_FP16_KERNEL_OBJECT}")
 
 add_library(dayan_runtime_vendor STATIC
   ${DAYAN_KERNEL_OBJECTS})
@@ -84,7 +82,7 @@ add_library(dayan_runtime_bridge STATIC
 target_include_directories(dayan_runtime_bridge PUBLIC
   src "${DAYAN_RUNTIME_INCLUDE_DIR}")
 find_package(OpenSSL REQUIRED COMPONENTS Crypto)
-target_include_directories(dayan_runtime_bridge PRIVATE "${DAYAN_KERNEL_ROOT}/demo/networks/yolov8n")
+target_include_directories(dayan_runtime_bridge PRIVATE "${DAYAN_KERNEL_ROOT}/demo/onnx/fp16")
 target_link_libraries(dayan_runtime_bridge PUBLIC dayan_runtime_vendor PRIVATE OpenSSL::Crypto)
 
 
@@ -132,8 +130,8 @@ target_link_libraries(test_dayan_onnx_model PRIVATE "${ONNXRUNTIME_LIBRARY}")
 set_target_properties(test_dayan_onnx_model PROPERTIES
   BUILD_RPATH "${ONNXRUNTIME_LIB_DIR}")
 
-add_executable(test_dayan_yolov8n_fp16 tests/direct/test_dayan_yolov8n_fp16.cpp)
-target_link_libraries(test_dayan_yolov8n_fp16 PRIVATE dayan_runtime_bridge)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(GDK_PIXBUF REQUIRED IMPORTED_TARGET gdk-pixbuf-2.0)
 
 add_executable(test_dayan_matmul tests/direct/test_dayan_matmul.cpp)
 target_include_directories(test_dayan_matmul PRIVATE src)
@@ -186,8 +184,8 @@ set_target_properties(test_dayan_yolo_postprocess PROPERTIES
   BUILD_RPATH "${ONNXRUNTIME_LIB_DIR}")
 
 add_executable(test_dayan_yolov8n tests/integration/test_dayan_yolov8n.cpp)
-target_include_directories(test_dayan_yolov8n PRIVATE src "${ONNXRUNTIME_INCLUDE_DIR}")
-target_link_libraries(test_dayan_yolov8n PRIVATE "${ONNXRUNTIME_LIBRARY}")
+target_include_directories(test_dayan_yolov8n PRIVATE "${ONNXRUNTIME_INCLUDE_DIR}")
+target_link_libraries(test_dayan_yolov8n PRIVATE "${ONNXRUNTIME_LIBRARY}" PkgConfig::GDK_PIXBUF)
 set_target_properties(test_dayan_yolov8n PROPERTIES
   BUILD_RPATH "${ONNXRUNTIME_LIB_DIR}")
 
@@ -199,4 +197,3 @@ add_test(NAME tensor_utils_test COMMAND tensor_utils_test)
 add_executable(cpu_reference_conv_test tests/unit/cpu_reference_conv_test.cpp)
 target_include_directories(cpu_reference_conv_test PRIVATE src)
 add_test(NAME cpu_reference_conv_test COMMAND cpu_reference_conv_test)
-

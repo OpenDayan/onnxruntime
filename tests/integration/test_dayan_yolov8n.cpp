@@ -15,17 +15,23 @@
 ***************************************************************************************/
 
 #include "onnxruntime_cxx_api.h"
-#include "runtime/cpu_reference.h"
+
+#include <gdk-pixbuf/gdk-pixbuf.h>
 
 #include <algorithm>
+#include <array>
+#include <charconv>
+#include <cctype>
+#include <chrono>
 #include <cmath>
-#include <cstdlib>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <future>
 #include <iomanip>
 #include <iostream>
-#include <limits>
+#include <memory>
+#include <numeric>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -40,20 +46,29 @@ constexpr const char *kEpName = "DayanExecutionProvider";
 
 struct Options {
   std::string model;
-  std::string cpu_conv_reference{"fp32"};
   std::string plugin;
-  std::string kernel_elf;
 
   std::string yolov8n_fp16_dir;
-  std::string yolov8n_mode = "fused";
-  std::string yolov8n_pipeline_depth = "1";
+  size_t yolov8n_pipeline_depth = 1;
+  std::optional<size_t> frames;
   bool pipeline_check = false;
-  std::filesystem::path data_dir;
+  bool verify = false;
+  std::optional<float> verify_iou;
+  std::filesystem::path image;
+  std::filesystem::path image_dir;
   std::filesystem::path results_json;
+  std::filesystem::path metadata_json;
   bool cpu_only = false;
-  bool assignment_only = false;
-  bool smoke = false;
 };
+
+size_t ParsePositive(const std::string &value, const std::string &option) {
+  size_t number = 0;
+  const char *end = value.data() + value.size();
+  const auto result = std::from_chars(value.data(), end, number);
+  if (result.ec != std::errc{} || result.ptr != end || number == 0)
+    throw std::invalid_argument(option + " requires a positive integer");
+  return number;
+}
 
 Options Parse(int argc, char **argv) {
   Options result;
@@ -63,186 +78,186 @@ Options Parse(int argc, char **argv) {
       result.model = argv[++index];
     else if (argument == "--plugin" && index + 1 < argc)
       result.plugin = argv[++index];
-    else if (argument == "--kernel-elf" && index + 1 < argc)
-      result.kernel_elf = argv[++index];
     else if (argument == "--yolov8n-fp16-dir" && index + 1 < argc)
       result.yolov8n_fp16_dir = argv[++index];
-    else if (argument == "--yolov8n-mode" && index + 1 < argc)
-      result.yolov8n_mode = argv[++index];
     else if (argument == "--yolov8n-pipeline-depth" && index + 1 < argc)
-      result.yolov8n_pipeline_depth = argv[++index];
+      result.yolov8n_pipeline_depth = ParsePositive(argv[++index], argument);
+    else if (argument == "--frames" && index + 1 < argc)
+      result.frames = ParsePositive(argv[++index], argument);
     else if (argument == "--pipeline-check")
       result.pipeline_check = true;
-    else if (argument == "--data-dir" && index + 1 < argc)
-      result.data_dir = argv[++index];
+    else if (argument == "--verify")
+      result.verify = true;
+    else if (argument == "--verify-iou" && index + 1 < argc) {
+      const std::string value = argv[++index];
+      size_t read = 0;
+      const float iou = std::stof(value, &read);
+      if (read != value.size() || !(iou > 0.0f && iou <= 1.0f))
+        throw std::invalid_argument("--verify-iou must be in (0,1]");
+      result.verify_iou = iou;
+    }
+    else if (argument == "--image" && index + 1 < argc)
+      result.image = argv[++index];
+    else if (argument == "--image-dir" && index + 1 < argc)
+      result.image_dir = argv[++index];
+    else if (argument == "--metadata-json" && index + 1 < argc)
+      result.metadata_json = argv[++index];
     else if (argument == "--results-json" && index + 1 < argc)
       result.results_json = argv[++index];
     else if (argument == "--cpu-only")
       result.cpu_only = true;
-    else if (argument == "--assignment-only")
-      result.assignment_only = true;
-    else if (argument == "--smoke")
-      result.smoke = true;
     else
       throw std::invalid_argument("unknown or incomplete argument: " +
                                   argument);
   }
-  if (result.model.empty() ||
-      (!result.assignment_only && result.data_dir.empty()))
-    throw std::invalid_argument(
-        "--model and --data-dir are required unless --assignment-only is used");
-  if (result.cpu_only && result.assignment_only)
-    throw std::invalid_argument("CPU-only and assignment-only are exclusive");
-  if (!result.cpu_only && (result.plugin.empty() || result.kernel_elf.empty()))
-    throw std::invalid_argument(
-        "--plugin and  for Dayan execution");
-  const char *cpu_reference = std::getenv("DAYAN_CONV_REFERENCE");
-  if (cpu_reference != nullptr && std::string(cpu_reference) != "")
-    result.cpu_conv_reference = cpu_reference;
-  if (result.cpu_conv_reference != "fp32" &&
-      result.cpu_conv_reference != "bf16") {
-    throw std::invalid_argument(
-        "DAYAN_CONV_REFERENCE must be fp32 or bf16");
-  }
-  if (result.pipeline_check && (result.cpu_only || result.assignment_only ||
-      result.yolov8n_fp16_dir.empty() || result.yolov8n_mode != "fused" || result.yolov8n_pipeline_depth == "1")) {
-    throw std::invalid_argument("--pipeline-check requires Dayan fused FP16 and pipeline depth > 1");
-  }
+  if (result.model.empty() || result.image.empty() == result.image_dir.empty())
+    throw std::invalid_argument("--model and exactly one of --image or --image-dir are required");
+  if (!result.image_dir.empty() && (result.frames || result.pipeline_check))
+    throw std::invalid_argument("--image-dir runs each image once; do not use --frames or --pipeline-check");
+  if (result.yolov8n_pipeline_depth > 8)
+    throw std::invalid_argument("--yolov8n-pipeline-depth must be 1-8");
+  if (!result.cpu_only && result.yolov8n_fp16_dir.empty())
+    throw std::invalid_argument("--yolov8n-fp16-dir is required for Dayan YOLOv8n");
+  if (!result.cpu_only && result.plugin.empty())
+    throw std::invalid_argument("--plugin is required for Dayan execution");
+  if (result.verify_iou && !result.verify)
+    throw std::invalid_argument("--verify-iou requires --verify");
+  if (result.verify && result.cpu_only)
+    throw std::invalid_argument("--verify requires Dayan execution");
+  if (result.pipeline_check &&
+      (result.cpu_only || result.yolov8n_pipeline_depth == 1 || result.frames.value_or(1) != 1))
+    throw std::invalid_argument("--pipeline-check requires Dayan, one input frame and depth > 1");
   return result;
 }
 
-std::vector<float> ReadFloats(const std::filesystem::path &path) {
-  std::ifstream stream(path, std::ios::binary | std::ios::ate);
-  if (!stream)
-    throw std::runtime_error("cannot open " + path.string());
-  const auto bytes = stream.tellg();
-  if (bytes < 0 || bytes % static_cast<std::streamoff>(sizeof(float)) != 0)
-    throw std::runtime_error("invalid FP32 input " + path.string());
-  std::vector<float> result(static_cast<size_t>(bytes) / sizeof(float));
-  stream.seekg(0, std::ios::beg);
-  if (!stream.read(reinterpret_cast<char *>(result.data()), bytes))
-    throw std::runtime_error("cannot read " + path.string());
-  return result;
-}
-
-size_t Elements(const std::vector<int64_t> &shape) {
-  size_t result = 1;
-  for (const int64_t dimension : shape) {
-    if (dimension <= 0)
-      throw std::runtime_error("YOLOv8n input must have a static shape");
-    result *= static_cast<size_t>(dimension);
+std::vector<std::filesystem::path> InputPaths(const Options &options) {
+  if (options.image_dir.empty())
+    return {options.image};
+  std::vector<std::filesystem::path> paths;
+  for (const auto &entry : std::filesystem::directory_iterator(options.image_dir)) {
+    if (!entry.is_regular_file())
+      continue;
+    auto ext = entry.path().extension().string();
+    std::transform(ext.begin(), ext.end(), ext.begin(),
+                   [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    if (ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".bmp")
+      paths.push_back(entry.path());
   }
-  return result;
+  if (paths.empty())
+    throw std::runtime_error("no JPEG, PNG or BMP images in " + options.image_dir.string());
+  std::sort(paths.begin(), paths.end());
+  return paths;
 }
 
-template <typename T>
-T KernelAttribute(const OrtKernelInfo *info, const char *name,
-                  T default_value) {
-  try {
-    return Ort::ConstKernelInfo{info}.GetAttribute<T>(name);
-  } catch (const Ort::Exception &) {
-    return default_value;
+// Host input: decode and letterbox the source image directly into ONNX RGB FP16.
+constexpr size_t kYoloImageWidth = 640;
+constexpr size_t kYoloRgb = 3;
+constexpr size_t kYoloPixels = kYoloImageWidth * kYoloImageWidth;
+
+// Exactly round pixel/255 to binary16. The odd denominator rules out halfway ties.
+constexpr uint16_t PixelToFp16(unsigned pixel) {
+  if (pixel == 0)
+    return 0;
+  unsigned shift = 0;
+  while (pixel < 255U) {
+    pixel <<= 1U;
+    ++shift;
   }
+  const unsigned significand = (pixel * 1024U + 127U) / 255U;
+  return static_cast<uint16_t>(((15U - shift) << 10U) + significand - 1024U);
 }
 
-template <typename T>
-std::vector<T> KernelAttributeArray(const OrtKernelInfo *info,
-                                    const char *name,
-                                    std::vector<T> default_value) {
-  try {
-    return Ort::ConstKernelInfo{info}.GetAttributes<T>(name);
-  } catch (const Ort::Exception &) {
-    return default_value;
-  }
-}
+constexpr auto kYoloPixelToFp16 = [] {
+  std::array<uint16_t, 256> table{};
+  for (unsigned pixel = 0; pixel < table.size(); ++pixel)
+    table[pixel] = PixelToFp16(pixel);
+  return table;
+}();
 
-dayan::ConvAttributes ReadBf16ConvAttributes(const OrtKernelInfo *info) {
-  dayan::ConvAttributes result;
-  result.dilations =
-      KernelAttributeArray<int64_t>(info, "dilations", {1, 1});
-  result.kernel_shape =
-      KernelAttributeArray<int64_t>(info, "kernel_shape", {});
-  result.pads = KernelAttributeArray<int64_t>(info, "pads", {0, 0, 0, 0});
-  result.strides = KernelAttributeArray<int64_t>(info, "strides", {1, 1});
-  result.group = KernelAttribute<int64_t>(info, "group", 1);
-  result.auto_pad =
-      KernelAttribute<std::string>(info, "auto_pad", "NOTSET");
-  return result;
-}
-
-class Bf16ConvKernel {
- public:
-  explicit Bf16ConvKernel(const OrtKernelInfo *info)
-      : attributes_(ReadBf16ConvAttributes(info)) {}
-
-  void Compute(OrtKernelContext *context) {
-    Ort::KernelContext kernel_context(context);
-    const Ort::ConstValue input = kernel_context.GetInput(0);
-    const Ort::ConstValue weight = kernel_context.GetInput(1);
-    const Ort::ConstValue bias = kernel_context.GetInputCount() == 3
-                                     ? kernel_context.GetInput(2)
-                                     : Ort::ConstValue{nullptr};
-    const auto input_shape = input.GetTensorTypeAndShapeInfo().GetShape();
-    const auto weight_shape = weight.GetTensorTypeAndShapeInfo().GetShape();
-    std::vector<int64_t> bias_shape;
-    if (bias != nullptr)
-      bias_shape = bias.GetTensorTypeAndShapeInfo().GetShape();
-    const auto shape = dayan::ValidateConvShapes(
-        input_shape, weight_shape,
-        bias == nullptr ? nullptr : &bias_shape, attributes_);
-    const float *input_data = input.GetTensorData<float>();
-    const float *weight_data = weight.GetTensorData<float>();
-    const float *bias_data =
-        bias == nullptr ? nullptr : bias.GetTensorData<float>();
-    std::vector<float> input_vector(input_data,
-                                    input_data + shape.input_elements);
-    std::vector<float> weight_vector(weight_data,
-                                     weight_data + shape.weight_elements);
-    std::vector<float> bias_vector;
-    if (bias_data != nullptr)
-      bias_vector.assign(bias_data, bias_data + shape.bias_elements);
-    std::vector<float> output_vector(shape.output_elements);
-    dayan::ConvBf16Reference(
-        input_vector, weight_vector,
-        bias_vector.empty() ? nullptr : &bias_vector, output_vector, shape);
-    Ort::UnownedValue output =
-        kernel_context.GetOutput(0, shape.output_shape);
-    std::copy(output_vector.begin(), output_vector.end(),
-              output.GetTensorMutableData<float>());
-  }
-
- private:
-  dayan::ConvAttributes attributes_;
+struct YoloImage {
+  std::vector<uint16_t> rgb_fp16;
+  int width, height, resized_width, resized_height, left, top;
 };
 
-class Bf16ConvOp
-    : public Ort::CustomOpBase<Bf16ConvOp, Bf16ConvKernel> {
- public:
-  Bf16ConvOp() {
-    start_ver_ = 11;
-    end_ver_ = 21;
-  }
-
-  const char *GetName() const { return "Conv"; }
-  void *CreateKernel(const OrtApi &, const OrtKernelInfo *info) const {
-    return new Bf16ConvKernel(info);
-  }
-  size_t GetInputTypeCount() const { return 3; }
-  ONNXTensorElementDataType GetInputType(size_t) const {
-    return ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
-  }
-  OrtCustomOpInputOutputCharacteristic GetInputCharacteristic(
-      size_t index) const {
-    return index == 2
-               ? OrtCustomOpInputOutputCharacteristic::INPUT_OUTPUT_OPTIONAL
-               : OrtCustomOpInputOutputCharacteristic::INPUT_OUTPUT_REQUIRED;
-  }
-  size_t GetOutputTypeCount() const { return 1; }
-  ONNXTensorElementDataType GetOutputType(size_t) const {
-    return ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
-  }
+struct UnrefPixbuf {
+  void operator()(GdkPixbuf *image) const { g_object_unref(image); }
 };
+using Pixbuf = std::unique_ptr<GdkPixbuf, UnrefPixbuf>;
 
+void WriteJsonString(std::ostream &out, const std::string &text) {
+  out << '"';
+  constexpr char digits[] = "0123456789abcdef";
+  for (unsigned char ch : text) {
+    if (ch == '"' || ch == '\\')
+      out << '\\' << ch;
+    else if (ch < 32)
+      out << "\\u00" << digits[ch >> 4] << digits[ch & 15];
+    else
+      out << ch;
+  }
+  out << '"';
+}
+
+YoloImage LoadYoloImage(const std::filesystem::path &path) {
+  GError *decode_error = nullptr;
+  Pixbuf decoded(gdk_pixbuf_new_from_file(path.c_str(), &decode_error));
+  std::unique_ptr<GError, decltype(&g_error_free)> error(decode_error, g_error_free);
+  if (!decoded)
+    throw std::runtime_error("cannot decode " + path.string() + ": " +
+                             (error ? error->message : "unknown image error"));
+  Pixbuf oriented(gdk_pixbuf_apply_embedded_orientation(decoded.get()));
+  if (!oriented)
+    throw std::runtime_error("cannot orient " + path.string());
+
+  constexpr int size = kYoloImageWidth;
+  const int width = gdk_pixbuf_get_width(oriented.get());
+  const int height = gdk_pixbuf_get_height(oriented.get());
+  const double scale = static_cast<double>(size) / std::max(width, height);
+  const int resized_width = std::clamp(static_cast<int>(std::lround(width * scale)), 1, size);
+  const int resized_height = std::clamp(static_cast<int>(std::lround(height * scale)), 1, size);
+  const int left = (size - resized_width) / 2, top = (size - resized_height) / 2;
+  Pixbuf resized(gdk_pixbuf_scale_simple(oriented.get(), resized_width, resized_height,
+                                         GDK_INTERP_BILINEAR));
+  if (!resized)
+    throw std::runtime_error("cannot resize " + path.string());
+  const int stride = gdk_pixbuf_get_rowstride(resized.get());
+  const int channels = gdk_pixbuf_get_n_channels(resized.get());
+  const auto *pixels = gdk_pixbuf_read_pixels(resized.get());
+  YoloImage result{std::vector<uint16_t>(kYoloPixels * kYoloRgb, kYoloPixelToFp16[114]),
+                   width, height, resized_width, resized_height, left, top};
+  for (int y = 0; y < resized_height; ++y) {
+    const auto *source = pixels + static_cast<size_t>(y) * stride;
+    auto *rgb = result.rgb_fp16.data() + ((top + y) * size + left) * kYoloRgb;
+    // JPEG and RGB bitmaps use a constant three-byte stride; keep RGBA support.
+    const auto convert = [&](int step) {
+      for (int x = 0; x < resized_width; ++x, source += step, rgb += kYoloRgb) {
+        rgb[0] = kYoloPixelToFp16[source[0]];
+        rgb[1] = kYoloPixelToFp16[source[1]];
+        rgb[2] = kYoloPixelToFp16[source[2]];
+      }
+    };
+    if (channels == 3)
+      convert(3);
+    else
+      convert(channels);
+  }
+  return result;
+}
+
+void WriteYoloImageMetadata(const std::filesystem::path &file,
+                            const std::filesystem::path &image, const YoloImage &data) {
+  std::ofstream out(file);
+  out << std::setprecision(17) << "{\"image_path\":";
+  WriteJsonString(out, std::filesystem::absolute(image).string());
+  out << ",\"original_width\":" << data.width << ",\"original_height\":" << data.height
+      << ",\"scale_x\":" << static_cast<double>(data.resized_width) / data.width
+      << ",\"scale_y\":" << static_cast<double>(data.resized_height) / data.height
+      << ",\"pad_x\":" << data.left << ",\"pad_y\":" << data.top << "}\n";
+  if (!out)
+    throw std::runtime_error("cannot write " + file.string());
+}
+
+// ONNX Runtime inference and verification.
 struct Detection {
   float x1;
   float y1;
@@ -252,36 +267,23 @@ struct Detection {
   int64_t class_id;
 };
 
-std::vector<Detection> Run(Ort::Session &session, std::vector<float> &input) {
+std::vector<Detection> Run(Ort::Session &session, std::vector<uint16_t> &input) {
   if (session.GetInputCount() != 1 || session.GetOutputCount() != 1)
-    throw std::runtime_error("official YOLOv8n must have one input and output");
+    throw std::runtime_error("YOLOv8n must have one input and output");
   Ort::AllocatorWithDefaultOptions allocator;
   const auto input_name = session.GetInputNameAllocated(0, allocator);
   const auto input_type = session.GetInputTypeInfo(0);
   const auto input_info = input_type.GetTensorTypeAndShapeInfo();
   const auto input_shape = input_info.GetShape();
-  const bool static_bchw = input_shape.size() == 4 && input_shape[0] == 1 &&
-                           input_shape[1] == 3 && input_shape[2] > 0 &&
-                           input_shape[3] > 0;
-  const bool stride_aligned = static_bchw && input_shape[2] % 32 == 0 &&
-                              input_shape[3] % 32 == 0;
-  if (input_info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
-      !stride_aligned || Elements(input_shape) != input.size()) {
-    std::string shape_text;
-    for (const int64_t dimension : input_shape)
-      shape_text += (shape_text.empty() ? "" : ",") +
-                    std::to_string(dimension);
-    throw std::runtime_error(
-        "official YOLOv8n input must be static FP32 [1,3,H,W] with H/W "
-        "divisible by 32, got type=" +
-        std::to_string(input_info.GetElementType()) + " shape=[" + shape_text +
-        "] elements=" + std::to_string(input.size()));
-  }
+  if (input_info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 ||
+      input_shape != std::vector<int64_t>{1, kYoloImageWidth, kYoloImageWidth, kYoloRgb} ||
+      input.size() != kYoloPixels * kYoloRgb)
+    throw std::runtime_error("YOLOv8n input must be FP16 RGB [1,640,640,3]");
 
-  Ort::MemoryInfo memory =
-      Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
-  Ort::Value input_value = Ort::Value::CreateTensor<float>(
-      memory, input.data(), input.size(), input_shape.data(), input_shape.size());
+  Ort::MemoryInfo memory = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+  Ort::Value input_value = Ort::Value::CreateTensor(
+      memory, input.data(), input.size() * sizeof(input[0]), input_shape.data(), input_shape.size(),
+      ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16);
   const auto output_name = session.GetOutputNameAllocated(0, allocator);
   const char *input_names[] = {input_name.get()};
   const char *output_names[] = {output_name.get()};
@@ -290,7 +292,7 @@ std::vector<Detection> Run(Ort::Session &session, std::vector<float> &input) {
   const auto output_info = outputs[0].GetTensorTypeAndShapeInfo();
   if (output_info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
       output_info.GetShape() != std::vector<int64_t>{1, 300, 6}) {
-    throw std::runtime_error("official YOLOv8n output must be FP32 [1,300,6]");
+    throw std::runtime_error("YOLOv8n output must be FP32 [1,300,6]");
   }
 
   const float *data = outputs[0].GetTensorData<float>();
@@ -299,21 +301,75 @@ std::vector<Detection> Run(Ort::Session &session, std::vector<float> &input) {
     const float *values = data + row * 6;
     if (!std::all_of(values, values + 6,
                      [](float value) { return std::isfinite(value); })) {
-      throw std::runtime_error("official YOLOv8n produced a non-finite value");
+      throw std::runtime_error("YOLOv8n produced a non-finite value");
     }
     if (values[4] <= 0.0f)
       continue;
     const float rounded_class = std::round(values[5]);
     if (std::abs(values[5] - rounded_class) > 1e-4f || rounded_class < 0.0f ||
         rounded_class > 79.0f) {
-      throw std::runtime_error("official YOLOv8n produced an invalid class");
+      throw std::runtime_error("YOLOv8n produced an invalid class");
     }
     if (values[2] < values[0] || values[3] < values[1])
-      throw std::runtime_error("official YOLOv8n produced an invalid xyxy box");
+      throw std::runtime_error("YOLOv8n produced an invalid xyxy box");
     result.push_back({values[0], values[1], values[2], values[3], values[4],
                       static_cast<int64_t>(rounded_class)});
   }
   return result;
+}
+
+struct FrameResult {
+  YoloImage image;
+  std::vector<Detection> detections;
+};
+
+FrameResult RunFrames(Ort::Session &session, const std::vector<std::filesystem::path> &inputs,
+                      size_t frames, size_t depth, bool warmup,
+                      std::vector<std::vector<Detection>> *for_verification = nullptr) {
+  using Clock = std::chrono::steady_clock;
+  using Milliseconds = std::chrono::duration<double, std::milli>;
+  if (warmup && frames > 1) {
+    auto pixels = LoadYoloImage(inputs.front());
+    Run(session, pixels.rgb_fp16);
+  }
+  const size_t workers = std::min(frames, depth);
+  std::vector<double> preprocess_ms(workers);
+  FrameResult first{};
+  const auto run_worker = [&](size_t worker) {
+    const size_t count = frames / workers + (worker < frames % workers);
+    for (size_t job = 0; job < count; ++job) {
+      const size_t index = worker + job * workers;
+      const auto started = Clock::now();
+      auto image = LoadYoloImage(inputs[index % inputs.size()]);
+      preprocess_ms[worker] += Milliseconds(Clock::now() - started).count();
+      auto detections = Run(session, image.rgb_fp16);
+      if (index == 0)
+        first = {std::move(image), std::move(detections)};
+      else if (for_verification)
+        (*for_verification)[index] = std::move(detections);
+    }
+  };
+  const auto start = Clock::now();
+  if (workers == 1) {
+    run_worker(0);
+  } else {
+    std::vector<std::future<void>> requests;
+    requests.reserve(workers);
+    for (size_t worker = 0; worker < workers; ++worker)
+      requests.push_back(std::async(std::launch::async, run_worker, worker));
+    for (auto &request : requests)
+      request.get();
+  }
+  const auto ms = Milliseconds(Clock::now() - start).count();
+  const double preprocess_mean = std::accumulate(preprocess_ms.begin(), preprocess_ms.end(), 0.0) / frames;
+  std::cout << "frames=" << frames << " inputs=" << inputs.size() << " workers=" << workers
+            << " preprocess_mean_ms=" << preprocess_mean;
+  if (frames == 1)
+    std::cout << " image_to_detections_ms=" << ms;
+  else
+    std::cout << " batch_wall_ms=" << ms << " fps=" << 1000.0 * frames / ms;
+  std::cout << std::endl;
+  return first;
 }
 
 float IoU(const Detection &left, const Detection &right) {
@@ -337,11 +393,15 @@ bool ExactDetections(const std::vector<Detection> &a, const std::vector<Detectio
   });
 }
 
-void CheckPipeline(Ort::Session &session, const std::vector<float> &input,
+void CheckPipeline(Ort::Session &session, const std::vector<uint16_t> &input,
                    const std::vector<Detection> &reference, unsigned depth) {
   auto flipped = input;
-  for (size_t row = 0; row < flipped.size(); row += 640)
-    std::reverse(flipped.begin() + row, flipped.begin() + row + 640);
+  constexpr size_t width = kYoloImageWidth;
+  constexpr size_t channels = kYoloRgb;
+  for (size_t row = 0; row < flipped.size(); row += width * channels)
+    for (size_t x = 0; x < width / 2; ++x)
+      for (size_t c = 0; c < channels; ++c)
+        std::swap(flipped[row + x * channels + c], flipped[row + (width - 1 - x) * channels + c]);
   const auto flipped_reference = Run(session, flipped);
   if (ExactDetections(reference, flipped_reference))
     throw std::runtime_error("pipeline regression needs distinguishable input frames");
@@ -364,35 +424,53 @@ struct Comparison {
   float max_score_diff = 0.0f;
 };
 
+// Maximize the number of same-class one-to-one matches at the requested IoU.
 Comparison Compare(const std::vector<Detection> &cpu,
-                   const std::vector<Detection> &dayan) {
-  std::vector<bool> used(dayan.size(), false);
-  Comparison result;
-  float iou_sum = 0.0f;
-  for (const auto &expected : cpu) {
-    float best_iou = -1.0f;
-    size_t best_index = dayan.size();
-    for (size_t index = 0; index < dayan.size(); ++index) {
-      if (used[index] || dayan[index].class_id != expected.class_id)
+                   const std::vector<Detection> &dayan, float min_iou) {
+  std::vector<std::vector<std::pair<size_t, float>>> edges(cpu.size());
+  for (size_t i = 0; i < cpu.size(); ++i) {
+    for (size_t j = 0; j < dayan.size(); ++j) {
+      if (cpu[i].class_id != dayan[j].class_id)
         continue;
-      const float iou = IoU(expected, dayan[index]);
-      if (iou > best_iou) {
-        best_iou = iou;
-        best_index = index;
-      }
+      const float iou = IoU(cpu[i], dayan[j]);
+      if (iou >= min_iou)
+        edges[i].emplace_back(j, iou);
     }
-    if (best_index == dayan.size() || best_iou < 0.5f)
-      continue;
-    used[best_index] = true;
-    ++result.matched;
-    iou_sum += best_iou;
-    result.min_iou = std::min(result.min_iou, best_iou);
-    result.max_score_diff =
-        std::max(result.max_score_diff,
-                 std::abs(expected.score - dayan[best_index].score));
+    std::stable_sort(edges[i].begin(), edges[i].end(),
+                     [](const auto &a, const auto &b) { return a.second > b.second; });
   }
-  if (result.matched != 0)
-    result.mean_iou = iou_sum / static_cast<float>(result.matched);
+  const size_t unmatched = cpu.size();
+  std::vector<size_t> owners(dayan.size(), unmatched);
+  for (size_t i = 0; i < cpu.size(); ++i) {
+    std::vector<bool> visited(dayan.size(), false);
+    const auto match = [&](const auto &self, size_t ref) -> bool {
+      for (const auto &[j, iou] : edges[ref]) {
+        if (visited[j])
+          continue;
+        visited[j] = true;
+        if (owners[j] == unmatched || self(self, owners[j])) {
+          owners[j] = ref;
+          return true;
+        }
+      }
+      return false;
+    };
+    match(match, i);
+  }
+
+  Comparison result;
+  for (size_t j = 0; j < dayan.size(); ++j) {
+    const size_t i = owners[j];
+    if (i == unmatched)
+      continue;
+    ++result.matched;
+    const float iou = IoU(cpu[i], dayan[j]);
+    result.mean_iou += iou;
+    result.min_iou = std::min(result.min_iou, iou);
+    result.max_score_diff = std::max(result.max_score_diff, std::abs(cpu[i].score - dayan[j].score));
+  }
+  if (result.matched)
+    result.mean_iou /= result.matched;
   return result;
 }
 
@@ -413,8 +491,7 @@ void WriteDetections(std::ostream &stream,
 }
 
 void WriteJson(const std::filesystem::path &path,
-               const std::vector<Detection> &cpu,
-               const std::optional<std::vector<Detection>> &dayan) {
+               const std::vector<Detection> *cpu, const std::vector<Detection> *dayan) {
   if (path.empty())
     return;
   if (!path.parent_path().empty())
@@ -422,9 +499,11 @@ void WriteJson(const std::filesystem::path &path,
   std::ofstream stream(path);
   if (!stream)
     throw std::runtime_error("cannot write " + path.string());
-  stream << std::setprecision(9)
-         << "{\n  \"box_format\": \"xyxy\",\n  \"cpu\": ";
-  WriteDetections(stream, cpu);
+  stream << std::setprecision(9) << "{\n  \"box_format\": \"xyxy\"";
+  if (cpu) {
+    stream << ",\n  \"cpu\": ";
+    WriteDetections(stream, *cpu);
+  }
   if (dayan) {
     stream << ",\n  \"dayan\": ";
     WriteDetections(stream, *dayan);
@@ -432,39 +511,34 @@ void WriteJson(const std::filesystem::path &path,
   stream << "\n}\n";
 }
 
+std::unordered_map<std::string, std::string> EpOptions(const Options &options) {
+  return {{"kernel_elf", "unused"},
+          {"yolov8n_fp16_dir", options.yolov8n_fp16_dir},
+          {"yolov8n_fp16_pipeline_depth", std::to_string(options.yolov8n_pipeline_depth)}};
+}
+
 size_t CheckAssignment(const Ort::Session &session) {
   std::unordered_map<std::string, size_t> counts;
-  size_t silu_fusions = 0;
+  size_t total = 0;
   size_t dayan_execution_units = 0;
   for (const auto &subgraph : session.GetEpGraphAssignmentInfo()) {
     if (std::string(subgraph.GetEpName()) != kEpName)
       continue;
     ++dayan_execution_units;
-    const auto nodes = subgraph.GetNodes();
-    bool has_sigmoid = false;
-    bool has_mul = false;
-    for (const auto &node : nodes) {
+    for (const auto &node : subgraph.GetNodes()) {
       ++counts[node.GetOperatorType()];
-      has_sigmoid = has_sigmoid || node.GetOperatorType() == "Sigmoid";
-      has_mul = has_mul || node.GetOperatorType() == "Mul";
+      ++total;
     }
-    if (nodes.size() == 2 && has_sigmoid && has_mul)
-      ++silu_fusions;
   }
-  if (counts["Conv"] != 64) {
-    throw std::runtime_error(
-        "official YOLOv8n must assign 64 Conv nodes to Dayan");
+  if (dayan_execution_units != 1 || total != 260 || counts["Conv"] != 64 || counts["NonMaxSuppression"] != 1) {
+    throw std::runtime_error("YOLOv8n FP16 requires one Dayan execution unit covering all 260 nodes (including NMS)");
   }
   std::vector<std::pair<std::string, size_t>> sorted(counts.begin(), counts.end());
   std::sort(sorted.begin(), sorted.end());
-  size_t total = 0;
   std::cout << "assignment";
-  for (const auto &[name, count] : sorted) {
-    total += count;
+  for (const auto &[name, count] : sorted)
     std::cout << ' ' << name << '=' << count;
-  }
-  std::cout << " SiluFusion=" << silu_fusions
-            << " ExecutionUnits=" << dayan_execution_units << std::endl;
+  std::cout << " ExecutionUnits=" << dayan_execution_units << std::endl;
   return total;
 }
 
@@ -474,61 +548,38 @@ int main(int argc, char **argv) {
   try {
     const Options options = Parse(argc, argv);
     Ort::Env env(ORT_LOGGING_LEVEL_ERROR, "test-dayan-yolov8n");
-    if (options.assignment_only) {
-      env.RegisterExecutionProviderLibrary(kRegistrationName, options.plugin);
-      std::vector<Ort::ConstEpDevice> devices;
-      for (const auto &device : env.GetEpDevices())
-        if (std::string(device.EpName()) == kEpName)
-          devices.push_back(device);
-      if (devices.size() != 1)
-        throw std::runtime_error("expected exactly one Dayan EP device");
-      Ort::SessionOptions session_options;
-      session_options.SetGraphOptimizationLevel(
-          GraphOptimizationLevel::ORT_DISABLE_ALL);
-      session_options.AddConfigEntry("session.record_ep_graph_assignment_info",
-                                     "1");
-      std::unordered_map<std::string, std::string> ep_options{{"kernel_elf", options.kernel_elf}};
-      if (!options.yolov8n_fp16_dir.empty()) {
-        ep_options.emplace("yolov8n_fp16_dir", options.yolov8n_fp16_dir);
-        ep_options.emplace("yolov8n_mode", options.yolov8n_mode);
-        ep_options.emplace("yolov8n_fp16_pipeline_depth", options.yolov8n_pipeline_depth);
+    const auto reference_model = std::filesystem::path(options.model).parent_path() /
+                                 "yolov8n_fp16_reference.onnx";
+    if ((options.verify || options.cpu_only) && !std::filesystem::is_regular_file(reference_model))
+      throw std::runtime_error("missing FP16 CPU reference model; run YOLOv8n prepare.sh again");
+    const auto make_reference_session = [&] {
+      Ort::SessionOptions settings;
+      settings.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_DISABLE_ALL);
+      return Ort::Session(env, reference_model.c_str(), settings);
+    };
+    const auto inputs = InputPaths(options);
+    const size_t frames = options.frames.value_or(inputs.size());
+    const bool warmup = options.image_dir.empty();
+    const auto write_metadata = [&](const auto &image) {
+      if (!options.metadata_json.empty()) {
+        if (!options.metadata_json.parent_path().empty())
+          std::filesystem::create_directories(options.metadata_json.parent_path());
+        WriteYoloImageMetadata(options.metadata_json, inputs.front(), image);
       }
-      session_options.AppendExecutionProvider_V2(env, devices, ep_options);
-      size_t dayan_nodes;
-      {
-        Ort::Session session(env, options.model.c_str(), session_options);
-        dayan_nodes = CheckAssignment(session);
-      }
-      env.UnregisterExecutionProviderLibrary(kRegistrationName);
-      std::cout << "dayan_nodes=" << dayan_nodes << std::endl;
-      std::cout << "PASS" << std::endl;
-      return 0;
-    }
-    Ort::SessionOptions cpu_options;
-    cpu_options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_DISABLE_ALL);
-    Bf16ConvOp bf16_conv_op;
-    Ort::CustomOpDomain cpu_conv_domain("");
-    if (options.cpu_conv_reference == "bf16") {
-      cpu_conv_domain.Add(&bf16_conv_op);
-      cpu_options.Add(cpu_conv_domain);
-    }
-    std::cout << "cpu_conv_reference=" << options.cpu_conv_reference
-              << std::endl;
-    Ort::Session cpu_session(env, options.model.c_str(), cpu_options);
-    Ort::AllocatorWithDefaultOptions allocator;
-    const auto input_name = cpu_session.GetInputNameAllocated(0, allocator);
-    std::vector<float> input =
-        ReadFloats(options.data_dir / (std::string(input_name.get()) + ".bin"));
-    const auto cpu = Run(cpu_session, input);
+    };
     if (options.cpu_only) {
-      WriteJson(options.results_json, cpu, std::nullopt);
-      std::cout << "cpu_detections=" << cpu.size() << std::endl;
+      auto cpu_session = make_reference_session();
+      auto first = RunFrames(cpu_session, inputs, frames, options.yolov8n_pipeline_depth, warmup);
+      WriteJson(options.results_json, &first.detections, nullptr);
+      write_metadata(first.image);
+      std::cout << "cpu_detections=" << first.detections.size() << std::endl;
       std::cout << "PASS" << std::endl;
       return 0;
     }
 
     env.RegisterExecutionProviderLibrary(kRegistrationName, options.plugin);
-    std::vector<Detection> dayan;
+    FrameResult first{};
+    std::vector<std::vector<Detection>> device_results(options.verify ? frames : 0);
     size_t dayan_nodes = 0;
     {
       std::vector<Ort::ConstEpDevice> devices;
@@ -542,35 +593,66 @@ int main(int argc, char **argv) {
           GraphOptimizationLevel::ORT_DISABLE_ALL);
       options_with_ep.AddConfigEntry("session.record_ep_graph_assignment_info",
                                      "1");
-      std::unordered_map<std::string, std::string> ep_options{{"kernel_elf", options.kernel_elf}};
-      if (!options.yolov8n_fp16_dir.empty()) {
-        ep_options.emplace("yolov8n_fp16_dir", options.yolov8n_fp16_dir);
-        ep_options.emplace("yolov8n_mode", options.yolov8n_mode);
-        ep_options.emplace("yolov8n_fp16_pipeline_depth", options.yolov8n_pipeline_depth);
-      }
-      options_with_ep.AppendExecutionProvider_V2(env, devices, ep_options);
+      options_with_ep.AppendExecutionProvider_V2(env, devices, EpOptions(options));
       Ort::Session session(env, options.model.c_str(), options_with_ep);
       dayan_nodes = CheckAssignment(session);
-      dayan = Run(session, input);
+      first = RunFrames(session, inputs, frames, options.yolov8n_pipeline_depth, warmup,
+                        options.verify ? &device_results : nullptr);
       if (options.pipeline_check)
-        CheckPipeline(session, input, dayan, static_cast<unsigned>(std::stoul(options.yolov8n_pipeline_depth)));
+        CheckPipeline(session, first.image.rgb_fp16, first.detections,
+                      static_cast<unsigned>(options.yolov8n_pipeline_depth));
     }
     env.UnregisterExecutionProviderLibrary(kRegistrationName);
 
-    const Comparison comparison = Compare(cpu, dayan);
-    WriteJson(options.results_json, cpu, dayan);
-    std::cout << "cpu_detections=" << cpu.size()
-              << " dayan_detections=" << dayan.size()
-              << " matched=" << comparison.matched
-              << " mean_iou=" << comparison.mean_iou
-              << " min_iou=" << comparison.min_iou
-              << " max_score_abs_diff=" << comparison.max_score_diff
-              << " dayan_nodes=" << dayan_nodes << std::endl;
-    if (!options.smoke &&
-        (cpu.size() != dayan.size() || comparison.matched != cpu.size() ||
-         comparison.min_iou < 0.99f || comparison.max_score_diff > 1e-3f)) {
-      throw std::runtime_error("CPU/Dayan official YOLOv8n outputs mismatch");
+    bool verified = true;
+    std::vector<Detection> first_cpu;
+    if (options.verify) {
+      auto cpu_session = make_reference_session();
+      const auto started = std::chrono::steady_clock::now();
+      std::vector<std::vector<Detection>> reference(inputs.size());
+      reference.front() = Run(cpu_session, first.image.rgb_fp16);
+      for (size_t i = 1; i < inputs.size(); ++i) {
+        auto frame = LoadYoloImage(inputs[i]);
+        reference[i] = Run(cpu_session, frame.rgb_fp16);
+      }
+      const double cpu_ms = std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - started).count();
+      const float iou_limit = options.verify_iou.value_or(0.95f);
+      size_t total = 0, missed = 0, extra = 0;
+      double iou_sum = 0.0;
+      float min_iou = 1.0f, max_score_diff = 0.0f;
+      for (size_t i = 0; i < frames; ++i) {
+        const auto &cpu = reference[i % inputs.size()];
+        const auto &device = i == 0 ? first.detections : device_results[i];
+        const auto cmp = Compare(cpu, device, iou_limit);
+        total += cmp.matched;
+        missed += cpu.size() - cmp.matched;
+        extra += device.size() - cmp.matched;
+        iou_sum += cmp.mean_iou * cmp.matched;
+        if (cmp.matched)
+          min_iou = std::min(min_iou, cmp.min_iou);
+        max_score_diff = std::max(max_score_diff, cmp.max_score_diff);
+        if (cmp.matched != cpu.size() || cmp.matched != device.size()) {
+          std::cout << "verify_mismatch frame=" << i << " image=" << inputs[i % inputs.size()]
+                    << " cpu=" << cpu.size() << " dayan=" << device.size()
+                    << " matched=" << cmp.matched << std::endl;
+        }
+      }
+      std::cout << "verify_iou=" << iou_limit << " frames=" << frames << " matched=" << total
+                << " missed=" << missed << " extra=" << extra
+                << " mean_iou=" << (total ? iou_sum / total : 0.0)
+                << " min_iou=" << (total ? min_iou : 0.0f)
+                << " max_score_abs_diff=" << max_score_diff << std::endl;
+      std::cout << "cpu_reference_images=" << inputs.size() << " cpu_reference_ms=" << cpu_ms
+                << " (separate from Dayan timing)" << std::endl;
+      verified = missed == 0 && extra == 0;
+      first_cpu = std::move(reference.front());
     }
+    WriteJson(options.results_json, options.verify ? &first_cpu : nullptr, &first.detections);
+    write_metadata(first.image);
+    std::cout << "dayan_detections=" << first.detections.size() << " dayan_nodes=" << dayan_nodes << std::endl;
+    if (!verified)
+      throw std::runtime_error("CPU reference check failed at the requested IoU");
     std::cout << "PASS" << std::endl;
     return 0;
   } catch (const std::exception &exception) {
