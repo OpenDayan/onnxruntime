@@ -155,7 +155,7 @@ public:
                    const GatherNdShape &);
 
   uint64_t RunYolov8nFp16(const float *image, float *predictions, const std::string &directory,
-                          bool fused = true);
+                          bool fused = true, unsigned pipeline_depth = 1);
 
   const std::string &kernel_elf() const noexcept { return kernel_elf_; }
   bool cpu_bf16_conv_reference() const noexcept {
@@ -190,9 +190,10 @@ private:
   DayanRuntime runtime_;
   std::vector<ProfileRecord> profile_records_;
   std::mutex mutex_;
-  std::unique_ptr<Yolov8nFp16Runner> yolov8n_fp16_;
+  std::shared_ptr<Yolov8nFp16Runner> yolov8n_fp16_;
   std::string yolov8n_directory_;
   bool yolov8n_fused_ = true;
+  unsigned yolov8n_pipeline_depth_ = 1;
 };
 
 using DeviceContextPtr = std::shared_ptr<DeviceContext>;

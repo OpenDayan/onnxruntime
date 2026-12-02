@@ -22,6 +22,7 @@
 #include <unordered_set>
 
 #include "plugin/ep.h"
+#include "runtime/yolov8n_fp16.h"
 
 namespace dayan {
 
@@ -198,6 +199,13 @@ OrtStatus *ORT_API_CALL DayanEpFactory::CreateEpImpl(
   if (yolo_mode != "fused" && yolo_mode != "seq")
     return Ort::GetApi().CreateStatus(ORT_INVALID_ARGUMENT, "yolov8n_mode must be fused or seq");
   config.yolov8n_fused = yolo_mode == "fused";
+  const auto depth = GetSessionOption(
+      *session_options, std::string(kOptionPrefix) + "yolov8n_fp16_pipeline_depth", "1");
+  if (depth.size() != 1 || depth[0] < '1' || depth[0] > '0' + kYolov8nFp16MaxPipelineDepth ||
+      (!config.yolov8n_fused && depth != "1"))
+    return Ort::GetApi().CreateStatus(ORT_INVALID_ARGUMENT,
+        "yolov8n_fp16_pipeline_depth must be 1-8 (seq requires 1)");
+  config.yolov8n_pipeline_depth = static_cast<unsigned>(depth[0] - '0');
   if (config.kernel_elf.empty()) {
     return factory.api_.CreateStatus(ORT_INVALID_ARGUMENT,
                                      "Dayan EP option kernel_elf is required");

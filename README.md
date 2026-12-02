@@ -144,3 +144,15 @@ done
 检查 `launches=1`。去掉 `--smoke` 才跑严格 FP32 检测对比；只查分区用 `--assignment-only`。
 
 旧路径：不设 `YOLO_FP16_DIR`，运行 `bash scripts/run_dayan_tests.sh yolov8n` 或 `bash scripts/run_dayan_tests.sh yolov8n-official`。
+
+### 可选：同一 Session 的 FP16 多帧流水
+
+使用配套 `dayan-base` 并重建 EP。添加 Dayan EP option
+`yolov8n_fp16_pipeline_depth=4`（默认 `1`；`fused` 支持 `1`–`8`，`seq` 只支持 `1`）。
+在**同一个** `Ort::Session` 上并发调用 `Run`，每次使用独立的输入和输出；连续同步调用不会产生帧间重叠。
+每次仍输入一张 FP32 `[1,3,640,640]`，每张仍只启动一次，输出和 ONNX 后处理不变。
+槽深决定在途帧和内存上限；先用 `4`，再按吞吐和延迟需求测试 `8`。
+
+复用上面的板测命令（`--yolov8n-mode fused`），追加
+`--yolov8n-pipeline-depth 4 --pipeline-check`。该测试在同一 Session 上并发提交原图和水平翻转图，
+检查所有返回的检测框与逐张串行参考完全一致。

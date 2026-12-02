@@ -22,12 +22,14 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iomanip>
 #include <iostream>
 #include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -44,6 +46,8 @@ struct Options {
 
   std::string yolov8n_fp16_dir;
   std::string yolov8n_mode = "fused";
+  std::string yolov8n_pipeline_depth = "1";
+  bool pipeline_check = false;
   std::filesystem::path data_dir;
   std::filesystem::path results_json;
   bool cpu_only = false;
@@ -65,6 +69,10 @@ Options Parse(int argc, char **argv) {
       result.yolov8n_fp16_dir = argv[++index];
     else if (argument == "--yolov8n-mode" && index + 1 < argc)
       result.yolov8n_mode = argv[++index];
+    else if (argument == "--yolov8n-pipeline-depth" && index + 1 < argc)
+      result.yolov8n_pipeline_depth = argv[++index];
+    else if (argument == "--pipeline-check")
+      result.pipeline_check = true;
     else if (argument == "--data-dir" && index + 1 < argc)
       result.data_dir = argv[++index];
     else if (argument == "--results-json" && index + 1 < argc)
@@ -95,6 +103,10 @@ Options Parse(int argc, char **argv) {
       result.cpu_conv_reference != "bf16") {
     throw std::invalid_argument(
         "DAYAN_CONV_REFERENCE must be fp32 or bf16");
+  }
+  if (result.pipeline_check && (result.cpu_only || result.assignment_only ||
+      result.yolov8n_fp16_dir.empty() || result.yolov8n_mode != "fused" || result.yolov8n_pipeline_depth == "1")) {
+    throw std::invalid_argument("--pipeline-check requires Dayan fused FP16 and pipeline depth > 1");
   }
   return result;
 }
@@ -318,6 +330,33 @@ float IoU(const Detection &left, const Detection &right) {
   return union_area > 0.0f ? intersection / union_area : 0.0f;
 }
 
+bool ExactDetections(const std::vector<Detection> &a, const std::vector<Detection> &b) {
+  return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](const auto &x, const auto &y) {
+    return std::tie(x.x1, x.y1, x.x2, x.y2, x.score, x.class_id) ==
+           std::tie(y.x1, y.y1, y.x2, y.y2, y.score, y.class_id);
+  });
+}
+
+void CheckPipeline(Ort::Session &session, const std::vector<float> &input,
+                   const std::vector<Detection> &reference, unsigned depth) {
+  auto flipped = input;
+  for (size_t row = 0; row < flipped.size(); row += 640)
+    std::reverse(flipped.begin() + row, flipped.begin() + row + 640);
+  const auto flipped_reference = Run(session, flipped);
+  if (ExactDetections(reference, flipped_reference))
+    throw std::runtime_error("pipeline regression needs distinguishable input frames");
+  std::vector<std::future<std::vector<Detection>>> requests;
+  for (unsigned i = 0; i < depth + 2; ++i)
+    requests.push_back(std::async(std::launch::async, [&session, &input, &flipped, i] {
+      auto frame = i % 2 ? flipped : input;
+      return Run(session, frame);
+    }));
+  for (unsigned i = 0; i < requests.size(); ++i)
+    if (!ExactDetections(requests[i].get(), i % 2 ? flipped_reference : reference))
+      throw std::runtime_error("concurrent Session.Run returned a different frame or detections");
+  std::cout << "pipeline_exact=" << requests.size() << '/' << requests.size() << std::endl;
+}
+
 struct Comparison {
   size_t matched = 0;
   float mean_iou = 0.0f;
@@ -452,6 +491,7 @@ int main(int argc, char **argv) {
       if (!options.yolov8n_fp16_dir.empty()) {
         ep_options.emplace("yolov8n_fp16_dir", options.yolov8n_fp16_dir);
         ep_options.emplace("yolov8n_mode", options.yolov8n_mode);
+        ep_options.emplace("yolov8n_fp16_pipeline_depth", options.yolov8n_pipeline_depth);
       }
       session_options.AppendExecutionProvider_V2(env, devices, ep_options);
       size_t dayan_nodes;
@@ -506,11 +546,14 @@ int main(int argc, char **argv) {
       if (!options.yolov8n_fp16_dir.empty()) {
         ep_options.emplace("yolov8n_fp16_dir", options.yolov8n_fp16_dir);
         ep_options.emplace("yolov8n_mode", options.yolov8n_mode);
+        ep_options.emplace("yolov8n_fp16_pipeline_depth", options.yolov8n_pipeline_depth);
       }
       options_with_ep.AppendExecutionProvider_V2(env, devices, ep_options);
       Ort::Session session(env, options.model.c_str(), options_with_ep);
       dayan_nodes = CheckAssignment(session);
       dayan = Run(session, input);
+      if (options.pipeline_check)
+        CheckPipeline(session, input, dayan, static_cast<unsigned>(std::stoul(options.yolov8n_pipeline_depth)));
     }
     env.UnregisterExecutionProviderLibrary(kRegistrationName);
 

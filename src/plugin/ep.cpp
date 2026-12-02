@@ -101,8 +101,10 @@ class FusedNodeComputeInfo final : public OrtNodeComputeInfo {
 public:
   enum class Kind { kSilu, kYolov8n };
 
-  FusedNodeComputeInfo(DeviceContextPtr context, Kind kind, std::string directory, bool fused)
-      : context_(std::move(context)), kind_(kind), directory_(std::move(directory)), fused_(fused) {
+  FusedNodeComputeInfo(DeviceContextPtr context, Kind kind, std::string directory, bool fused,
+                       unsigned pipeline_depth)
+      : context_(std::move(context)), kind_(kind), directory_(std::move(directory)), fused_(fused),
+        pipeline_depth_(pipeline_depth) {
     ort_version_supported = ORT_API_VERSION;
     CreateState = CreateStateImpl;
     Compute = ComputeImpl;
@@ -124,7 +126,7 @@ private:
   }
 
   static OrtStatus *RunYolov8n(OrtKernelContext *kernel_context, DeviceContext &context,
-                               const std::string &directory, bool fused) {
+                               const std::string &directory, bool fused, unsigned pipeline_depth) {
     Ort::KernelContext ort_context(kernel_context);
     const Ort::ConstValue input = ort_context.GetInput(0);
     const auto info = input.GetTensorTypeAndShapeInfo();
@@ -134,8 +136,8 @@ private:
     }
     Ort::UnownedValue output = ort_context.GetOutput(0, std::vector<int64_t>{1, 84, 8400});
     const auto start = std::chrono::steady_clock::now();
-    const auto cycles = context.RunYolov8nFp16(input.GetTensorData<float>(),
-                                               output.GetTensorMutableData<float>(), directory, fused);
+    const auto cycles = context.RunYolov8nFp16(input.GetTensorData<float>(), output.GetTensorMutableData<float>(),
+                                               directory, fused, pipeline_depth);
     if (std::getenv("DAYAN_YOLOV8N_FP16_CYCLES") != nullptr) {
       const auto wall =
           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
@@ -154,7 +156,7 @@ private:
     auto &self = *static_cast<FusedNodeComputeInfo *>(compute_info);
     auto &context = **static_cast<DeviceContextPtr *>(compute_state);
     if (self.kind_ == Kind::kYolov8n)
-      return RunYolov8n(kernel_context, context, self.directory_, self.fused_);
+      return RunYolov8n(kernel_context, context, self.directory_, self.fused_, self.pipeline_depth_);
     Ort::KernelContext ort_context(kernel_context);
     const Ort::ConstValue input = ort_context.GetInput(0);
     const auto info = input.GetTensorTypeAndShapeInfo();
@@ -180,6 +182,7 @@ private:
   Kind kind_;
   std::string directory_;
   bool fused_;
+  unsigned pipeline_depth_;
 };
 
 } // namespace
@@ -898,7 +901,8 @@ OrtStatus *ORT_API_CALL DayanEp::CompileImpl(
       return Ort::GetApi().CreateStatus(ORT_EP_FAIL, "Dayan Compile expected a SiLU subgraph or YOLOv8n");
     node_compute_infos[index] = new FusedNodeComputeInfo(
         ep.device_context_, yolov8n ? FusedNodeComputeInfo::Kind::kYolov8n : FusedNodeComputeInfo::Kind::kSilu,
-        yolov8n ? ep.config_.yolov8n_fp16_dir : std::string(), ep.config_.yolov8n_fused);
+        yolov8n ? ep.config_.yolov8n_fp16_dir : std::string(), ep.config_.yolov8n_fused,
+        ep.config_.yolov8n_pipeline_depth);
     if (ep_context_nodes != nullptr)
       ep_context_nodes[index] = nullptr;
   }
